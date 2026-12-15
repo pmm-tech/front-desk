@@ -47,20 +47,48 @@ def get_all_inn_room():
 							 fields=['name', 'room_type', 'bed_type', 'allow_smoke', 'view', 'room_status'],
 							 order_by='name asc')
 
+def _set_room_status(room, new_status, source):
+	"""Write room_status via direct DB set_value AND insert a Version row so
+	the change appears on the Inn Room form timeline.
+
+	Keeps `frappe.db.set_value` (does NOT use doc.save()) to avoid the
+	`calculate_total_amenities_cost` validate hook (which crashes when an
+	amenity has no buying Item Price) and TimestampMismatchError on bulk
+	saves.
+	"""
+	old = frappe.db.get_value("Inn Room", room, "room_status")
+	if old == new_status:
+		return
+
+	frappe.db.set_value("Inn Room", room, "room_status", new_status)
+
+	# Insert a Version row with the same JSON shape that Frappe 15's
+	# Version.set_diff writes (see frappe/core/doctype/version/version.py).
+	# Keys: changed, added, removed, row_changed, data_import, updater_reference.
+	version_data = frappe.as_json({
+		"changed": [["room_status", old, new_status]],
+		"added": [],
+		"removed": [],
+		"row_changed": [],
+		"data_import": None,
+		"updater_reference": {"doctype": "Inn Room", "docname": room, "label": source},
+	})
+	frappe.get_doc({
+		"doctype": "Version",
+		"ref_doctype": "Inn Room",
+		"docname": room,
+		"data": version_data,
+	}).insert(ignore_permissions=True)
+
+
 @frappe.whitelist()
 def update_room_status(rooms, mode):
 	is_failed = []
-	is_housekeeping_assistant = False
-	is_housekeeping_supervisor = False
-	is_administrator = False
 
-	for role in frappe.get_roles(frappe.session.user):
-		if role == 'Housekeeping Assistant':
-			is_housekeeping_assistant = True
-		elif role == 'Housekeeping Supervisor':
-			is_housekeeping_supervisor = True
-		elif role == 'Administrator':
-			is_administrator = True
+	roles = set(frappe.get_roles(frappe.session.user))
+	is_housekeeping_assistant = "Housekeeping Assistant" in roles
+	is_housekeeping_supervisor = "Housekeeping Supervisor" in roles
+	is_administrator = "Administrator" in roles
 
 	if mode == 'clean':
 		for room in  json.loads(rooms):
@@ -69,13 +97,18 @@ def update_room_status(rooms, mode):
 
 			if door_status == 'No Status' or door_status == 'Sleeping Out':
 				if room_status == 'Vacant Dirty':
-					frappe.db.set_value('Inn Room', room, 'room_status', 'Vacant Clean')
+					_set_room_status(room, 'Vacant Clean', 'update_room_status')
 				elif room_status == 'Occupied Dirty':
-					frappe.db.set_value('Inn Room', room, 'room_status', 'Occupied Clean')
+					_set_room_status(room, 'Occupied Clean', 'update_room_status')
 				elif room_status == 'Vacant Clean' and (is_housekeeping_supervisor or is_housekeeping_assistant or is_administrator):
-					frappe.db.set_value('Inn Room', room, 'room_status', 'Vacant Ready')
+					_set_room_status(room, 'Vacant Ready', 'update_room_status')
+				elif room_status == 'Occupied Clean':
+					is_failed.append(room)
 				else:
 					is_failed.append(room)
+			else:
+				# Door is DND or Double Lock — cannot clean
+				is_failed.append(room)
 
 		if len(is_failed) > 0:
 			return 'Some Rooms status updated. Some room status cannot be updated: ' + str(is_failed)
@@ -86,9 +119,9 @@ def update_room_status(rooms, mode):
 			room_status = frappe.db.get_value('Inn Room', room, 'room_status')
 
 			if room_status == 'Vacant Clean' or room_status == 'Vacant Ready':
-				frappe.db.set_value('Inn Room', room, 'room_status', 'Vacant Dirty')
+				_set_room_status(room, 'Vacant Dirty', 'update_room_status')
 			elif room_status == 'Occupied Clean':
-				frappe.db.set_value('Inn Room', room, 'room_status', 'Occupied Dirty')
+				_set_room_status(room, 'Occupied Dirty', 'update_room_status')
 			else:
 				is_failed.append(room)
 
@@ -103,48 +136,29 @@ def update_single_room_status(room, mode):
 		raise ValueError("inappropriate value of mode")
 
 	is_failed = False
-	is_housekeeping = False
-	is_housekeeping_assistant = False
-	is_housekeeping_supervisor = False
-	is_administrator = False
 
-	for role in frappe.get_roles(frappe.session.user):
-		if role == 'Housekeeping':
-			is_housekeeping = True
-			is_housekeeping_assistant = False
-			is_housekeeping_supervisor = False
-			is_administrator = False
-		elif role == 'Housekeeping Assistant':
-			is_housekeeping_assistant = True
-			is_housekeeping = False
-			is_housekeeping_supervisor = False
-			is_administrator = False
-		elif role == 'Housekeeping Supervisor':
-			is_housekeeping_assistant = False
-			is_housekeeping = False
-			is_housekeeping_supervisor = True
-			is_administrator = False
-		elif role == 'Administrator':
-			is_administrator = True
-			is_housekeeping = False
-			is_housekeeping_assistant = False
-			is_housekeeping_supervisor = False
+	roles = set(frappe.get_roles(frappe.session.user))
+	is_housekeeping_assistant = "Housekeeping Assistant" in roles
+	is_housekeeping_supervisor = "Housekeeping Supervisor" in roles
+	is_administrator = "Administrator" in roles
 
 	if mode == 'clean':
 		door_status = frappe.db.get_value('Inn Room', room, 'door_status')
 		room_status = frappe.db.get_value('Inn Room', room, 'room_status')
 		if door_status == 'No Status' or door_status == 'Sleeping Out':
 			if room_status == 'Vacant Dirty':
-				frappe.db.set_value('Inn Room', room, 'room_status', 'Vacant Clean')
+				_set_room_status(room, 'Vacant Clean', 'update_single_room_status')
 			elif room_status == 'Occupied Dirty':
-				frappe.db.set_value('Inn Room', room, 'room_status', 'Occupied Clean')
+				_set_room_status(room, 'Occupied Clean', 'update_single_room_status')
 			elif room_status == 'Vacant Clean':
-				if not is_housekeeping and ( is_housekeeping_supervisor or is_housekeeping_assistant or is_administrator):
-					frappe.db.set_value('Inn Room', room, 'room_status', 'Vacant Ready')
+				if is_housekeeping_supervisor or is_housekeeping_assistant or is_administrator:
+					_set_room_status(room, 'Vacant Ready', 'update_single_room_status')
 				else:
-					pass
+					return 'Room ' + room + ' is Vacant Clean; only a Housekeeping Supervisor, Housekeeping Assistant, or Administrator can set it to Vacant Ready.'
 			else:
 				is_failed = True
+		else:
+			return 'Room ' + room + ' is ' + str(door_status) + '; cannot clean room.'
 
 		if is_failed:
 			return 'Room Status cannot be updated. Please try again.'
@@ -155,9 +169,9 @@ def update_single_room_status(room, mode):
 		room_status = frappe.db.get_value('Inn Room', room, 'room_status')
 
 		if room_status == 'Vacant Clean' or room_status == 'Vacant Ready':
-			frappe.db.set_value('Inn Room', room, 'room_status', 'Vacant Dirty')
+			_set_room_status(room, 'Vacant Dirty', 'update_single_room_status')
 		elif room_status == 'Occupied Clean':
-			frappe.db.set_value('Inn Room', room, 'room_status', 'Occupied Dirty')
+			_set_room_status(room, 'Occupied Dirty', 'update_single_room_status')
 		else:
 			is_failed = True
 
@@ -185,7 +199,7 @@ def update_single_room_status(room, mode):
 		elif last_out.room_availability == "Stayed":
 			# if room is stayed, then room will be set to finish and room set to out of order
 			# frontdesk will give guest another room, not from mobile
-			last_out.status = "Finisehd"
+			last_out.status = "Finished"
 			last_out.save()
 
 			room_booking = frappe.new_doc("Inn Room Booking")
