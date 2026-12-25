@@ -521,3 +521,155 @@ class TestRoomChargePostingMigrationSimulation(FrappeTestCase):
 			row["active_key"],
 			"RSV-PARTIAL|R-PARTIAL|2026-03-01|Breakfast Charge",
 		)
+
+	def test_preflight_sql_grouping_detects_case_accent_and_trailing_space_duplicates(self):
+		self._add_posting("RCP-VARIANTS", "2026-04-01")
+		# Case-insensitive duplicate (utf8mb4_unicode_ci).
+		self._add_snapshot(
+			"SN-CASE-UPPER", "RSV-CASE", "R-CASE", "RCP-VARIANTS", creation="2026-04-01 01:00:00"
+		)
+		self._add_snapshot(
+			"SN-CASE-LOWER", "rsv-case", "R-CASE", "RCP-VARIANTS", creation="2026-04-01 02:00:00"
+		)
+		# PAD SPACE duplicate: trailing space in room_id.
+		self._add_snapshot(
+			"SN-TRAIL-PLAIN", "RSV-TRAIL", "R-TRAIL", "RCP-VARIANTS", creation="2026-04-01 03:00:00"
+		)
+		self._add_snapshot(
+			"SN-TRAIL-SPACE", "RSV-TRAIL", "R-TRAIL ", "RCP-VARIANTS", creation="2026-04-01 04:00:00"
+		)
+		# Accent-insensitive duplicate.
+		self._add_snapshot(
+			"SN-ACCENT-PLAIN", "RSV-ACCENT", "R-ACCENT", "RCP-VARIANTS", creation="2026-04-01 05:00:00"
+		)
+		self._add_snapshot(
+			"SN-ACCENT-ACUTE", "RSV-ÁCCENT", "R-ACCENT", "RCP-VARIANTS", creation="2026-04-01 06:00:00"
+		)
+		frappe.db.commit()
+
+		duplicates = migration.preflight_active_duplicates()
+		self.assertEqual(len(duplicates), 3)
+		by_snapshots = {
+			frozenset(group["snapshot_names"]): group for group in duplicates
+		}
+		self.assertIn(
+			frozenset(["SN-CASE-UPPER", "SN-CASE-LOWER"]), by_snapshots
+		)
+		self.assertIn(
+			frozenset(["SN-TRAIL-PLAIN", "SN-TRAIL-SPACE"]), by_snapshots
+		)
+		self.assertIn(
+			frozenset(["SN-ACCENT-PLAIN", "SN-ACCENT-ACUTE"]), by_snapshots
+		)
+		for group in duplicates:
+			self.assertEqual(group["active_snapshot_count"], 2)
+
+		# The documented read-only production query reaches the same verdict.
+		documented_query = migration.PRE_MIGRATION_ACTIVE_DUPLICATE_QUERY
+		for real_table, temp_table in (
+			("tabInn Room Charge Posted", self.posted),
+			("tabInn Room Charge Posting", self.posting),
+			("tabInn Folio Transaction", self.trx),
+			("tabInn Folio", self.folio),
+		):
+			documented_query = documented_query.replace(real_table, temp_table)
+		self.assertEqual(len(frappe.db.sql(documented_query, as_dict=True)), 3)
+
+		with self.assertRaises(frappe.ValidationError) as context:
+			migration.execute()
+		message = str(context.exception)
+		for expected in (
+			"SN-CASE-UPPER",
+			"SN-CASE-LOWER",
+			"SN-TRAIL-PLAIN",
+			"SN-TRAIL-SPACE",
+			"SN-ACCENT-PLAIN",
+			"SN-ACCENT-ACUTE",
+			"RSV-CASE",
+			"rsv-case",
+			"RSV-TRAIL",
+			"R-TRAIL ",
+			"RSV-ACCENT",
+			"RSV-ÁCCENT",
+		):
+			self.assertIn(expected, message)
+
+		# Aborted before any DDL/index build: no 1062, schema remains old.
+		for column in (
+			"audit_date",
+			"charge_type",
+			"is_active",
+			migration.ACTIVE_KEY_COLUMN,
+		):
+			self.assertFalse(migration._column_exists(column))
+		self.assertFalse(migration._index_exists(migration.ACTIVE_KEY_INDEX))
+		self.assertEqual(
+			frappe.db.sql("select count(*) from `{0}`".format(self.posted))[0][0], 6
+		)
+
+	def test_preflight_respects_is_active_zero_on_partially_migrated_table(self):
+		self._add_posting("RCP-PARTIAL-INACTIVE", "2026-05-01")
+		self._add_folio("FOL-PARTIAL-INACTIVE", "Open")
+		self._add_trx(
+			"FT-PARTIAL-SHARED",
+			transaction_type="Room Charge",
+			is_void=0,
+			parent="FOL-PARTIAL-INACTIVE",
+			audit_date="2026-05-01",
+		)
+		self._add_snapshot(
+			"SN-PARTIAL-ACTIVE",
+			"RSV-PARTIAL-INACTIVE",
+			"R-PARTIAL-INACTIVE",
+			"RCP-PARTIAL-INACTIVE",
+			folio_transaction_id="FT-PARTIAL-SHARED",
+			creation="2026-05-01 01:00:00",
+		)
+		self._add_snapshot(
+			"SN-PARTIAL-INACTIVE",
+			"RSV-PARTIAL-INACTIVE",
+			"R-PARTIAL-INACTIVE",
+			"RCP-PARTIAL-INACTIVE",
+			folio_transaction_id="FT-PARTIAL-SHARED",
+			creation="2026-05-01 02:00:00",
+		)
+		frappe.db.commit()
+
+		# Partially migrated state: base columns + generated active_key exist,
+		# no unique index; one row is already inactive (e.g. from an earlier
+		# partial run / old patch) while the other is active.
+		added = migration._add_missing_columns()
+		self.assertIn(migration.ACTIVE_KEY_COLUMN, added)
+		frappe.db.sql(
+			"""update `{0}`
+			      set `audit_date` = '2026-05-01', `charge_type` = 'Room Charge',
+			          `is_active` = 1
+			    where `name` = 'SN-PARTIAL-ACTIVE'""".format(self.posted)
+		)
+		frappe.db.sql(
+			"""update `{0}`
+			      set `audit_date` = '2026-05-01', `charge_type` = 'Room Charge',
+			          `is_active` = 0
+			    where `name` = 'SN-PARTIAL-INACTIVE'""".format(self.posted)
+		)
+		frappe.db.commit()
+		self.assertFalse(migration._index_exists(migration.ACTIVE_KEY_INDEX))
+		self.assertIsNotNone(self._snapshot_state("SN-PARTIAL-ACTIVE")["active_key"])
+		self.assertIsNone(self._snapshot_state("SN-PARTIAL-INACTIVE")["active_key"])
+
+		# Inactive live-linked row must not count as an active duplicate.
+		self.assertEqual(migration.preflight_active_duplicates(), [])
+		summary = migration.execute()
+		self.assertFalse(summary.get("skipped"))
+		self.assertEqual(summary.get("columns_added"), [])
+		self.assertTrue(summary.get("unique_index_added"))
+		self.assertTrue(migration._index_exists(migration.ACTIVE_KEY_INDEX))
+		active = self._snapshot_state("SN-PARTIAL-ACTIVE")
+		self.assertEqual(active["is_active"], 1)
+		self.assertEqual(
+			active["active_key"],
+			"RSV-PARTIAL-INACTIVE|R-PARTIAL-INACTIVE|2026-05-01|Room Charge",
+		)
+		inactive = self._snapshot_state("SN-PARTIAL-INACTIVE")
+		self.assertEqual(inactive["is_active"], 0)
+		self.assertIsNone(inactive["active_key"])

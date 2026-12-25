@@ -32,21 +32,117 @@ The migration is deliberately split into four idempotent steps:
    folio is not cancelled).
 4. Add the UNIQUE index on ``active_key``.
 
+On a partially migrated table where ``is_active`` already exists, the preflight
+respects ``is_active = 0`` (those rows have a NULL generated key) so recovery
+reruns do not false-abort on already-inactive snapshots.
+
 Every step checks the current schema before acting, so a re-run after a failed
 or interrupted migration completes cleanly without reactivating rows already
 marked inactive.
 
 Read-only duplicate query for production (pre-migration schema, safe to run
-from a read-only client; matches the patch preflight):
+from a read-only client; matches the patch preflight). Duplicate detection is
+done in SQL with GROUP BY under the same ``utf8mb4_unicode_ci`` collation as
+the unique index, so case/accent/PAD-SPACE-equivalent keys are caught before
+DDL:
 
-    SELECT COALESCE(rcp.audit_date, ft.audit_date) AS audit_date,
-           p.reservation_id AS reservation_id,
-           p.room_id AS room_id,
-           CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
-                ELSE 'Room Charge' END AS charge_type,
+    SELECT k.audit_date AS audit_date,
+           k.reservation_id AS reservation_id,
+           k.room_id AS room_id,
+           k.charge_type AS charge_type,
            COUNT(*) AS active_snapshot_count,
-           GROUP_CONCAT(p.name ORDER BY p.creation, p.name SEPARATOR ', ') AS snapshot_names,
-           GROUP_CONCAT(DISTINCT p.parent SEPARATOR ', ') AS posting_names
+           GROUP_CONCAT(k.snapshot_name ORDER BY k.snapshot_creation, k.snapshot_name SEPARATOR ', ') AS snapshot_names,
+           GROUP_CONCAT(DISTINCT k.posting_name SEPARATOR ', ') AS posting_names,
+           GROUP_CONCAT(k.folio_transaction_label ORDER BY k.snapshot_creation, k.snapshot_name SEPARATOR ', ') AS folio_transaction_ids
+      FROM (
+        SELECT CAST(COALESCE(rcp.audit_date, ft.audit_date) AS CHAR)
+                   COLLATE utf8mb4_unicode_ci AS audit_date,
+               p.reservation_id COLLATE utf8mb4_unicode_ci AS reservation_id,
+               p.room_id COLLATE utf8mb4_unicode_ci AS room_id,
+               (CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
+                     ELSE 'Room Charge' END) COLLATE utf8mb4_unicode_ci AS charge_type,
+               p.name AS snapshot_name,
+               p.parent AS posting_name,
+               p.creation AS snapshot_creation,
+               COALESCE(NULLIF(TRIM(p.folio_transaction_id), ''), '<blank legacy>')
+                   AS folio_transaction_label
+          FROM `tabInn Room Charge Posted` p
+          LEFT JOIN `tabInn Room Charge Posting` rcp
+                 ON rcp.name = p.parent
+                AND p.parenttype = 'Inn Room Charge Posting'
+          LEFT JOIN `tabInn Folio Transaction` ft ON ft.name = p.folio_transaction_id
+          LEFT JOIN `tabInn Folio` f ON f.name = ft.parent
+         WHERE p.parenttype = 'Inn Room Charge Posting'
+           AND p.reservation_id IS NOT NULL AND TRIM(p.reservation_id) <> ''
+           AND p.room_id IS NOT NULL AND TRIM(p.room_id) <> ''
+           AND COALESCE(rcp.audit_date, ft.audit_date) IS NOT NULL
+           AND (CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
+                     ELSE 'Room Charge' END) IS NOT NULL
+           AND TRIM(CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
+                         ELSE 'Room Charge' END) <> ''
+           AND (
+                 TRIM(COALESCE(p.folio_transaction_id, '')) = ''
+                 OR (
+                      ft.name IS NOT NULL
+                      AND COALESCE(ft.is_void, 0) = 0
+                      AND COALESCE(f.status, 'Open') <> 'Cancel'
+                 )
+           )
+      ) AS k
+     GROUP BY k.audit_date, k.reservation_id, k.room_id, k.charge_type
+    HAVING COUNT(*) > 1
+     ORDER BY k.audit_date, k.reservation_id, k.room_id, k.charge_type;
+"""
+
+from __future__ import unicode_literals
+
+import frappe
+
+TABLE = "tabInn Room Charge Posted"
+POSTING_TABLE = "tabInn Room Charge Posting"
+FOLIO_TRANSACTION_TABLE = "tabInn Folio Transaction"
+FOLIO_TABLE = "tabInn Folio"
+
+ACTIVE_KEY_COLUMN = "active_key"
+ACTIVE_KEY_INDEX = "uniq_active_room_charge_key"
+# Matches the table/active_key column collation used by the unique index
+# (case-insensitive, accent-insensitive, PAD SPACE).
+KEY_COLLATION = "utf8mb4_unicode_ci"
+
+ACTIVE_KEY_EXPRESSION = """case when `is_active` = 1
+    and `reservation_id` is not null and trim(`reservation_id`) <> ''
+    and `room_id` is not null and trim(`room_id`) <> ''
+    and `audit_date` is not null
+    and `charge_type` is not null and trim(`charge_type`) <> ''
+  then concat_ws('|', `reservation_id`, `room_id`, `audit_date`, `charge_type`)
+  else null end"""
+
+# Kept for operators/tests: the documented, read-only preflight query against
+# the pre-migration schema. Runtime preflight uses the same expressions built
+# from the constants below so it also works on a partially migrated table.
+PRE_MIGRATION_ACTIVE_DUPLICATE_QUERY = """SELECT k.audit_date AS audit_date,
+       k.reservation_id AS reservation_id,
+       k.room_id AS room_id,
+       k.charge_type AS charge_type,
+       COUNT(*) AS active_snapshot_count,
+       GROUP_CONCAT(k.snapshot_name ORDER BY k.snapshot_creation, k.snapshot_name SEPARATOR ', ') AS snapshot_names,
+       GROUP_CONCAT(DISTINCT k.posting_name SEPARATOR ', ') AS posting_names,
+       GROUP_CONCAT(
+           k.folio_transaction_label
+           ORDER BY k.snapshot_creation, k.snapshot_name SEPARATOR ', '
+       ) AS folio_transaction_ids
+  FROM (
+    SELECT CAST(COALESCE(rcp.audit_date, ft.audit_date) AS CHAR)
+               COLLATE utf8mb4_unicode_ci AS audit_date,
+           p.reservation_id COLLATE utf8mb4_unicode_ci AS reservation_id,
+           p.room_id COLLATE utf8mb4_unicode_ci AS room_id,
+           (CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
+                 ELSE 'Room Charge' END) COLLATE utf8mb4_unicode_ci AS charge_type,
+           p.name AS snapshot_name,
+           p.parent AS posting_name,
+           p.creation AS snapshot_creation,
+           COALESCE(NULLIF(TRIM(p.folio_transaction_id), ''), '<blank legacy>')
+               AS folio_transaction_label
       FROM `tabInn Room Charge Posted` p
       LEFT JOIN `tabInn Room Charge Posting` rcp
              ON rcp.name = p.parent
@@ -69,75 +165,10 @@ from a read-only client; matches the patch preflight):
                   AND COALESCE(f.status, 'Open') <> 'Cancel'
              )
        )
-     GROUP BY COALESCE(rcp.audit_date, ft.audit_date), p.reservation_id, p.room_id,
-              CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
-                   ELSE 'Room Charge' END
-    HAVING COUNT(*) > 1
-     ORDER BY audit_date, reservation_id, room_id, charge_type;
-"""
-
-from __future__ import unicode_literals
-
-import frappe
-
-TABLE = "tabInn Room Charge Posted"
-POSTING_TABLE = "tabInn Room Charge Posting"
-FOLIO_TRANSACTION_TABLE = "tabInn Folio Transaction"
-FOLIO_TABLE = "tabInn Folio"
-
-ACTIVE_KEY_COLUMN = "active_key"
-ACTIVE_KEY_INDEX = "uniq_active_room_charge_key"
-
-ACTIVE_KEY_EXPRESSION = """case when `is_active` = 1
-    and `reservation_id` is not null and trim(`reservation_id`) <> ''
-    and `room_id` is not null and trim(`room_id`) <> ''
-    and `audit_date` is not null
-    and `charge_type` is not null and trim(`charge_type`) <> ''
-  then concat_ws('|', `reservation_id`, `room_id`, `audit_date`, `charge_type`)
-  else null end"""
-
-# Kept for operators/tests: the documented, read-only preflight query against
-# the pre-migration schema. Runtime preflight uses the same expressions built
-# from the constants below so it also works on a partially migrated table.
-PRE_MIGRATION_ACTIVE_DUPLICATE_QUERY = """SELECT COALESCE(rcp.audit_date, ft.audit_date) AS audit_date,
-       p.reservation_id AS reservation_id,
-       p.room_id AS room_id,
-       CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
-            ELSE 'Room Charge' END AS charge_type,
-       COUNT(*) AS active_snapshot_count,
-       GROUP_CONCAT(p.name ORDER BY COALESCE(p.creation, '1900-01-01'), p.name SEPARATOR ', ') AS snapshot_names,
-       GROUP_CONCAT(DISTINCT p.parent SEPARATOR ', ') AS posting_names,
-       GROUP_CONCAT(
-           COALESCE(NULLIF(TRIM(p.folio_transaction_id), ''), '<blank legacy>')
-           ORDER BY COALESCE(p.creation, '1900-01-01'), p.name SEPARATOR ', '
-       ) AS folio_transaction_ids
-  FROM `tabInn Room Charge Posted` p
-  LEFT JOIN `tabInn Room Charge Posting` rcp
-         ON rcp.name = p.parent
-        AND p.parenttype = 'Inn Room Charge Posting'
-  LEFT JOIN `tabInn Folio Transaction` ft ON ft.name = p.folio_transaction_id
-  LEFT JOIN `tabInn Folio` f ON f.name = ft.parent
- WHERE p.parenttype = 'Inn Room Charge Posting'
-   AND p.reservation_id IS NOT NULL AND TRIM(p.reservation_id) <> ''
-   AND p.room_id IS NOT NULL AND TRIM(p.room_id) <> ''
-   AND COALESCE(rcp.audit_date, ft.audit_date) IS NOT NULL
-   AND (CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
-             ELSE 'Room Charge' END) IS NOT NULL
-   AND TRIM(CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
-                 ELSE 'Room Charge' END) <> ''
-   AND (
-         TRIM(COALESCE(p.folio_transaction_id, '')) = ''
-         OR (
-              ft.name IS NOT NULL
-              AND COALESCE(ft.is_void, 0) = 0
-              AND COALESCE(f.status, 'Open') <> 'Cancel'
-         )
-   )
- GROUP BY COALESCE(rcp.audit_date, ft.audit_date), p.reservation_id, p.room_id,
-          CASE WHEN ft.name IS NOT NULL THEN ft.transaction_type
-               ELSE 'Room Charge' END
+  ) AS k
+ GROUP BY k.audit_date, k.reservation_id, k.room_id, k.charge_type
 HAVING COUNT(*) > 1
- ORDER BY audit_date, reservation_id, room_id, charge_type"""
+ ORDER BY k.audit_date, k.reservation_id, k.room_id, k.charge_type"""
 
 
 class ActiveRoomChargeSnapshotDuplicateError(frappe.ValidationError):
@@ -201,13 +232,19 @@ def _preflight_charge_type_expression():
 	)
 
 
-def _preflight_active_where(audit_expr, charge_expr):
+def _preflight_active_where(audit_expr, charge_expr, respect_is_active=False):
+	is_active_clause = ""
+	if respect_is_active:
+		# On a partially migrated table, is_active already exists and an
+		# inactive row has a NULL generated active_key; respect the application's
+		# active rule (is_active=0 -> inactive) so recovery does not false-abort.
+		is_active_clause = "\n\t\tand coalesce(p.`is_active`, 1) = 1"
 	return """p.`parenttype` = 'Inn Room Charge Posting'
 		and p.`reservation_id` is not null and trim(p.`reservation_id`) <> ''
 		and p.`room_id` is not null and trim(p.`room_id`) <> ''
 		and {audit_expr} is not null
 		and {charge_expr} is not null
-		and trim({charge_expr}) <> ''
+		and trim({charge_expr}) <> ''{is_active_clause}
 		and (
 			trim(coalesce(p.`folio_transaction_id`, '')) = ''
 			or (
@@ -215,29 +252,35 @@ def _preflight_active_where(audit_expr, charge_expr):
 				and coalesce(ft.`is_void`, 0) = 0
 				and coalesce(f.`status`, 'Open') <> 'Cancel'
 			)
-		)""".format(audit_expr=audit_expr, charge_expr=charge_expr)
+		)""".format(
+		audit_expr=audit_expr,
+		charge_expr=charge_expr,
+		is_active_clause=is_active_clause,
+	)
 
 
-def preflight_active_duplicates():
-	"""Return active duplicate key groups using only read-only SELECTs.
-
-	The active rule matches the application:
-	* a blank ``folio_transaction_id`` is a legacy snapshot and stays active;
-	* a linked snapshot is active only when its ``Inn Folio Transaction`` exists,
-	  is not voided and its folio is not cancelled;
-	* the key columns must be populated (otherwise no generated key exists).
-	"""
-	if not _table_exists():
-		return []
-
+def _preflight_key_expressions():
 	audit_expr = _preflight_audit_date_expression()
 	charge_expr = _preflight_charge_type_expression()
-	active_where = _preflight_active_where(audit_expr, charge_expr)
-	rows = frappe.db.sql(
-		"""select {audit_expr} as audit_date,
-		          p.`reservation_id` as reservation_id,
-		          p.`room_id` as room_id,
-		          {charge_expr} as charge_type,
+	return (
+		audit_expr,
+		charge_expr,
+		"cast({0} as char) collate {1}".format(audit_expr, KEY_COLLATION),
+		"p.`reservation_id` collate {0}".format(KEY_COLLATION),
+		"p.`room_id` collate {0}".format(KEY_COLLATION),
+		"({0}) collate {1}".format(charge_expr, KEY_COLLATION),
+	)
+
+
+def _fetch_duplicate_group_rows(
+	audit_key_expr, reservation_key_expr, room_key_expr, charge_key_expr, active_where, key
+):
+	audit_date, reservation_id, room_id, charge_type = key
+	return frappe.db.sql(
+		"""select {audit_key_expr} as audit_date,
+		          p.`reservation_id` as snapshot_reservation_id,
+		          p.`room_id` as snapshot_room_id,
+		          {charge_type_expr} as snapshot_charge_type,
 		          p.`name` as snapshot_name,
 		          p.`parent` as posting_name,
 		          p.`folio_transaction_id` as folio_transaction_id,
@@ -255,10 +298,82 @@ def preflight_active_duplicates():
 		     left join `{folio_table}` f
 		            on f.`name` = ft.`parent`
 		    where {active_where}
-		    order by audit_date, p.`reservation_id`, p.`room_id`, charge_type,
-		             coalesce(p.`creation`, '1900-01-01'), p.`name`""".format(
-			audit_expr=audit_expr,
-			charge_expr=charge_expr,
+		      and {audit_key_expr} = %s
+		      and {reservation_key_expr} = %s
+		      and {room_key_expr} = %s
+		      and {charge_key_expr} = %s
+		    order by coalesce(p.`creation`, '1900-01-01'), p.`name`""".format(
+			audit_key_expr=audit_key_expr,
+			charge_type_expr=charge_key_expr,
+			reservation_key_expr=reservation_key_expr,
+			room_key_expr=room_key_expr,
+			charge_key_expr=charge_key_expr,
+			active_where=active_where,
+			table=TABLE,
+			posting_table=POSTING_TABLE,
+			trx_table=FOLIO_TRANSACTION_TABLE,
+			folio_table=FOLIO_TABLE,
+		),
+		(audit_date, reservation_id, room_id, charge_type),
+		as_dict=True,
+	)
+
+
+def preflight_active_duplicates():
+	"""Return active duplicate key groups using only read-only SELECTs.
+
+	Duplicate detection is done by MariaDB with GROUP BY under the same
+	``utf8mb4_unicode_ci`` collation as the ``active_key`` unique index, so
+	case-, accent- and trailing-space-equivalent keys cannot slip past preflight
+	and then fail the unique-index build.
+
+	The active rule matches the application:
+	* a blank ``folio_transaction_id`` is a legacy snapshot and stays active;
+	* a linked snapshot is active only when its ``Inn Folio Transaction`` exists,
+	  is not voided and its folio is not cancelled;
+	* on a partially migrated table where ``is_active`` exists, rows marked
+	  ``is_active = 0`` are inactive (their generated key is NULL);
+	* the key columns must be populated (otherwise no generated key exists).
+	"""
+	if not _table_exists():
+		return []
+
+	audit_expr, charge_expr, audit_key_expr, reservation_key_expr, room_key_expr, charge_key_expr = (
+		_preflight_key_expressions()
+	)
+	respect_is_active = _column_exists("is_active")
+	active_where = _preflight_active_where(
+		audit_expr, charge_expr, respect_is_active=respect_is_active
+	)
+
+	group_rows = frappe.db.sql(
+		"""select k.audit_date as audit_date,
+		          k.reservation_id as reservation_id,
+		          k.room_id as room_id,
+		          k.charge_type as charge_type,
+		          count(*) as active_snapshot_count
+		     from (
+		       select {audit_key_expr} as audit_date,
+		              {reservation_key_expr} as reservation_id,
+		              {room_key_expr} as room_id,
+		              {charge_key_expr} as charge_type
+		         from `{table}` p
+		         left join `{posting_table}` rcp
+		                on rcp.`name` = p.`parent`
+		               and p.`parenttype` = 'Inn Room Charge Posting'
+		         left join `{trx_table}` ft
+		                on ft.`name` = p.`folio_transaction_id`
+		         left join `{folio_table}` f
+		                on f.`name` = ft.`parent`
+		        where {active_where}
+		     ) k
+		    group by k.audit_date, k.reservation_id, k.room_id, k.charge_type
+		   having count(*) > 1
+		    order by k.audit_date, k.reservation_id, k.room_id, k.charge_type""".format(
+			audit_key_expr=audit_key_expr,
+			reservation_key_expr=reservation_key_expr,
+			room_key_expr=room_key_expr,
+			charge_key_expr=charge_key_expr,
 			active_where=active_where,
 			table=TABLE,
 			posting_table=POSTING_TABLE,
@@ -268,37 +383,48 @@ def preflight_active_duplicates():
 		as_dict=True,
 	)
 
-	grouped = {}
-	for row in rows:
-		audit_date = row.get("audit_date")
-		audit_date = str(audit_date) if audit_date is not None else None
-		key = (
-			audit_date,
-			row.get("reservation_id"),
-			row.get("room_id"),
-			row.get("charge_type"),
-		)
-		snapshot = {
-			"snapshot_name": row.get("snapshot_name"),
-			"posting_name": row.get("posting_name"),
-			"folio_transaction_id": row.get("folio_transaction_id") or "",
-			"linked_transaction_id": row.get("linked_transaction_id"),
-			"linked_transaction_type": row.get("linked_transaction_type"),
-			"linked_is_void": row.get("linked_is_void"),
-			"folio_status": row.get("folio_status"),
-			"snapshot_creation": (
-				str(row.get("snapshot_creation"))
-				if row.get("snapshot_creation") is not None
-				else ""
-			),
-		}
-		grouped.setdefault(key, []).append(snapshot)
-
 	duplicates = []
-	for key, snapshots in grouped.items():
-		if len(snapshots) <= 1:
-			continue
-		audit_date, reservation_id, room_id, charge_type = key
+	for group in group_rows:
+		audit_date = group.get("audit_date")
+		audit_date = str(audit_date) if audit_date is not None else None
+		reservation_id = group.get("reservation_id")
+		room_id = group.get("room_id")
+		charge_type = group.get("charge_type")
+		key = (audit_date, reservation_id, room_id, charge_type)
+		rows = _fetch_duplicate_group_rows(
+			audit_key_expr,
+			reservation_key_expr,
+			room_key_expr,
+			charge_key_expr,
+			active_where,
+			key,
+		)
+		snapshots = []
+		for row in rows:
+			snapshots.append(
+				{
+					"snapshot_name": row.get("snapshot_name"),
+					"posting_name": row.get("posting_name"),
+					"folio_transaction_id": row.get("folio_transaction_id") or "",
+					"linked_transaction_id": row.get("linked_transaction_id"),
+					"linked_transaction_type": row.get("linked_transaction_type"),
+					"linked_is_void": row.get("linked_is_void"),
+					"folio_status": row.get("folio_status"),
+					"reservation_id": row.get("snapshot_reservation_id"),
+					"room_id": row.get("snapshot_room_id"),
+					"charge_type": row.get("snapshot_charge_type"),
+					"audit_date": (
+						str(row.get("audit_date"))
+						if row.get("audit_date") is not None
+						else None
+					),
+					"snapshot_creation": (
+						str(row.get("snapshot_creation"))
+						if row.get("snapshot_creation") is not None
+						else ""
+					),
+				}
+			)
 		duplicates.append(
 			{
 				"active_key": "|".join(
@@ -321,6 +447,23 @@ def preflight_active_duplicates():
 	return duplicates
 
 
+def _group_key_label(group, field):
+	"""Show every raw variant (e.g. case or trailing-space forms) in a group."""
+	values = []
+	for snap in group.get("snapshots", []):
+		value = snap.get(field)
+		if value is None:
+			value = group.get(field)
+		if value is None:
+			continue
+		value = str(value)
+		if value not in values:
+			values.append(value)
+	if not values:
+		return ""
+	return " / ".join(sorted(values))
+
+
 def format_duplicate_error(duplicates):
 	lines = [
 		"Aborting migration of Inn Room Charge Posted: {0} active duplicate "
@@ -336,10 +479,10 @@ def format_duplicate_error(duplicates):
 			"{0}. reservation={1}, room={2}, audit_date={3}, charge_type={4} "
 			"({5} active snapshots)".format(
 				index,
-				group.get("reservation_id"),
-				group.get("room_id"),
+				_group_key_label(group, "reservation_id"),
+				_group_key_label(group, "room_id"),
 				group.get("audit_date"),
-				group.get("charge_type"),
+				_group_key_label(group, "charge_type"),
 				group.get("active_snapshot_count"),
 			)
 		)
