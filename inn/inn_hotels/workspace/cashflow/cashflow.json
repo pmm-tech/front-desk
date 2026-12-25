@@ -1,0 +1,121 @@
+{
+ "charts": [],
+ "content": "[{\"id\":\"ecfHeader001\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Cashflow</b></span>\",\"col\":12}},{\"id\":\"ecfShortcut1\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Executive Cashflow\",\"col\":3}},{\"id\":\"ecfSpacer001\",\"type\":\"spacer\",\"data\":{\"col\":12}},{\"id\":\"ecfCard0001\",\"type\":\"card\",\"data\":{\"card_name\":\"Cashflow\",\"col\":4}},{\"id\":\"ecfCard0002\",\"type\":\"card\",\"data\":{\"card_name\":\"Cashflow Setup\",\"col\":4}},{\"id\":\"ecfCard0003\",\"type\":\"card\",\"data\":{\"card_name\":\"Reports\",\"col\":4}}]",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "accounting",
+ "idx": 0,
+ "indicator_color": "blue",
+ "is_hidden": 0,
+ "label": "Cashflow",
+ "links": [
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Cashflow",
+   "link_count": 1,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Executive Cashflow",
+   "link_count": 0,
+   "link_to": "executive-cashflow",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Cashflow Setup",
+   "link_count": 3,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Inn Cashflow Settings",
+   "link_count": 0,
+   "link_to": "Inn Cashflow Settings",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Inn Cashflow Bucket",
+   "link_count": 0,
+   "link_to": "Inn Cashflow Bucket",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Inn Cashflow Period Entry",
+   "link_count": 0,
+   "link_to": "Inn Cashflow Period Entry",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Reports",
+   "link_count": 1,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Front Desk Daily Revenue Recap",
+   "link_count": 0,
+   "link_to": "Front Desk Daily Revenue Recap",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-12-25 09:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Inn Hotels",
+ "name": "Cashflow",
+ "number_cards": [],
+ "owner": "Administrator",
+ "parent_page": "Home",
+ "public": 1,
+ "quick_lists": [],
+ "roles": [
+  {
+   "role": "Hotel Manager"
+  },
+  {
+   "role": "Accounts Manager"
+  },
+  {
+   "role": "System Manager"
+  }
+ ],
+ "sequence_id": 6.0,
+ "shortcuts": [
+  {
+   "color": "Blue",
+   "doc_view": "",
+   "label": "Executive Cashflow",
+   "link_to": "executive-cashflow",
+   "type": "Page"
+  }
+ ],
+ "title": "Cashflow"
+}
