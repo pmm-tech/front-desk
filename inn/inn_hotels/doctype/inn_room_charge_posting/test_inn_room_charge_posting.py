@@ -6,6 +6,8 @@ from __future__ import unicode_literals
 import datetime
 import json
 import math
+import threading
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -63,6 +65,8 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self._created_rcps = []
 		self._created_audit_logs = []
 		self._created_users = []
+		self._created_roles = []
+		self._created_custom_perms = []
 		self._clean()
 		self._seed()
 
@@ -192,6 +196,20 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			frappe.db.sql("delete from `tabUser Permission` where user = %s", user_id)
 			frappe.db.sql("delete from `tabUser` where name = %s", user_id)
 		self._created_users = []
+		for perm_id in list(self._created_custom_perms):
+			frappe.db.sql("delete from `tabCustom DocPerm` where name = %s", perm_id)
+		self._created_custom_perms = []
+		for role_id in list(self._created_roles):
+			frappe.db.sql("delete from `tabHas Role` where role = %s", role_id)
+			frappe.db.sql("delete from `tabRole` where name = %s", role_id)
+		self._created_roles = []
+		frappe.db.sql(
+			"delete from `tabCustom DocPerm` where parent = 'Inn Room Charge Posting' and role = %s",
+			"_T163P-PostingWriter",
+		)
+		frappe.db.sql("delete from `tabHas Role` where role = %s", "_T163P-PostingWriter")
+		frappe.db.sql("delete from `tabRole` where name = %s", "_T163P-PostingWriter")
+		frappe.clear_cache(doctype="Inn Room Charge Posting")
 
 		frappe.db.sql("delete from `tabInn Folio` where customer_id = %s", self.CUSTOMER)
 		frappe.db.sql("delete from `tabInn Reservation` where customer_id = %s", self.CUSTOMER)
@@ -1125,7 +1143,7 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(rcp2.already_posted[0].folio_transaction_id, new_rc.name)
 		self.assertEqual(rcp2.already_posted_total, 450000.0)
 
-	def test_posting_endpoints_require_create_permission_for_read_only_roles(self):
+	def test_posting_endpoints_require_write_permission_for_read_only_roles(self):
 		"""Read-only roles are denied explicitly by both posting/retry endpoints."""
 		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
 		rcp = self._make_rcp([(rsv, folio)])
@@ -1138,6 +1156,9 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			)
 			try:
 				frappe.set_user(user)
+				self.assertFalse(
+					frappe.has_permission("Inn Room Charge Posting", "write", doc=rcp.name)
+				)
 				with self.assertRaises(frappe.PermissionError):
 					post_room_charges(rcp.name, batch_payload)
 				with self.assertRaises(frappe.PermissionError):
@@ -1151,16 +1172,19 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			self.assertEqual(len(rcp.tobe_posted), 1)
 			self.assertEqual(len(rcp.already_posted), 0)
 
-	def test_posting_endpoints_allow_roles_that_can_create_posting(self):
-		"""A user with the posting create role (plus bundle perms) can post."""
+	def test_posting_endpoints_allow_stock_frontdesk_posting_roles(self):
+		"""The stock front-office role combination with write on the posting can post."""
 		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
 		rcp = self._make_rcp([(rsv, folio)])
 		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
 		user = self._make_user(
-			"_t163p-posting-role@example.com", ["Hotel Manager", "Hotel Reservation User"]
+			"_t163p-stock-frontdesk@example.com", ["Hotel Manager", "Hotel Reservation User"]
 		)
 		try:
 			frappe.set_user(user)
+			self.assertTrue(
+				frappe.has_permission("Inn Room Charge Posting", "write", doc=rcp.name)
+			)
 			result = post_room_charges(rcp.name, payload)
 		finally:
 			frappe.set_user("Administrator")
@@ -1173,8 +1197,60 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(len(rcp.tobe_posted), 0)
 		self.assertEqual(len(rcp.already_posted), 1)
 
-	def test_posting_batch_locks_posting_row_with_for_update(self):
-		"""The batch poster locks the posting row and reads current child state."""
+	def test_posting_endpoints_allow_write_only_posting_role_post_and_retry(self):
+		"""A user with write (but not create) on the posting can post and retry."""
+		user = self._make_write_only_posting_user("_t163p-write-only@example.com")
+		rsv1, folio1 = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_1
+		)
+		rsv2, folio2 = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		rcp = self._make_rcp([(rsv1, folio1), (rsv2, folio2)])
+		rows = {row.reservation_id: row.name for row in rcp.tobe_posted}
+		try:
+			frappe.set_user(user)
+			self.assertTrue(
+				frappe.has_permission("Inn Room Charge Posting", "write", doc=rcp.name)
+			)
+			self.assertFalse(
+				frappe.has_permission("Inn Room Charge Posting", "create", doc=rcp.name)
+			)
+			post_result = post_individual_room_charges(
+				rcp.name, json.dumps([rows[rsv1.name]])
+			)
+		finally:
+			frappe.set_user("Administrator")
+		self.assertNotIn("<b>Skipped</b>", post_result)
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(len(rcp.tobe_posted), 1)
+		self.assertEqual(len(self._folio_trxs(folio1.name)), 3)
+
+		# Retry the remaining pending row on a Closed posting with the same write-only user.
+		rcp.status = "Closed"
+		rcp.flags.ignore_links = True
+		rcp.save(ignore_permissions=True)
+		frappe.db.commit()
+		rcp.reload()
+		pending_payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		try:
+			frappe.set_user(user)
+			retry_result = post_room_charges(rcp.name, pending_payload)
+		finally:
+			frappe.set_user("Administrator")
+		self.assertNotIn("<b>Skipped</b>", retry_result)
+		rcp.reload()
+		self.assertEqual(rcp.status, "Closed")
+		self.assertEqual(len(rcp.already_posted), 2)
+		self.assertEqual(len(rcp.tobe_posted), 0)
+		self.assertEqual(rcp.already_posted_total, 900000.0)
+		trxs = self._folio_trxs(folio2.name)
+		self.assertEqual(len(trxs), 3)
+		self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+
+	def test_posting_batch_takes_single_posting_lock_first_and_no_other_locks(self):
+		"""Exactly one lock is taken: the posting row, before any other batch read."""
 		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
 		rcp = self._make_rcp([(rsv, folio)])
 		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
@@ -1191,9 +1267,137 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		lock_queries = [
 			q
 			for q in queries
-			if "tabinn room charge posting" in q.lower() and "for update" in q.lower()
+			if "for update" in q.lower() or "lock in share mode" in q.lower()
 		]
-		self.assertTrue(lock_queries, msg="posting batch must lock the posting row FOR UPDATE")
+		# Our batch takes the single posting-row lock first, before any read.
+		self.assertTrue(queries)
+		self.assertIn("tabinn room charge posting", queries[0].lower())
+		self.assertIn("for update", queries[0].lower())
+		self.assertTrue(
+			any("tabinn room charge posting" in q.lower() for q in lock_queries)
+		)
+		# No full-scan/join locking read across snapshots or folios (the old
+		# idempotency FOR UPDATE), and never a locking read on Inn Folio itself.
+		# Remaining locks are Frappe's own single-record save/delete/naming locks.
+		for query in lock_queries:
+			lower = query.lower()
+			self.assertNotIn(" join ", lower, msg="full-scan locking read: {0}".format(query))
+			self.assertNotIn("`tabinn folio`", lower, msg="folio locking read: {0}".format(query))
+			if "tabinn room charge posting" in lower:
+				continue
+			self.assertTrue(
+				"where `name`=" in lower
+				or "where `parent`=" in lower
+				or "from `tabseries`" in lower,
+				msg="unexpected locking read: {0}".format(query),
+			)
+
+	def test_concurrent_open_posting_and_closed_retry_no_deadlock_or_double_post(self):
+		"""Concurrent Open posting + Closed retry finish cleanly with no deadlock/duplicates."""
+		open_done, open_done_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_1
+		)
+		open_pending, open_pending_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		closed_done, closed_done_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_1
+		)
+		closed_pending, closed_pending_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		open_rcp = self._make_rcp(
+			[(open_done, open_done_folio), (open_pending, open_pending_folio)]
+		)
+		open_first = [row.name for row in open_rcp.tobe_posted if row.reservation_id == open_done.name][0]
+		self.assertNotIn(
+			"<b>Skipped</b>", post_individual_room_charges(open_rcp.name, json.dumps([open_first]))
+		)
+		open_rcp.reload()
+		self.assertEqual(open_rcp.status, "Open")
+		self.assertEqual(len(open_rcp.already_posted), 1)
+		self.assertEqual(len(open_rcp.tobe_posted), 1)
+
+		closed_rcp = self._make_rcp(
+			[(closed_done, closed_done_folio), (closed_pending, closed_pending_folio)]
+		)
+		closed_first = [row.name for row in closed_rcp.tobe_posted if row.reservation_id == closed_done.name][0]
+		self.assertNotIn(
+			"<b>Skipped</b>", post_individual_room_charges(closed_rcp.name, json.dumps([closed_first]))
+		)
+		closed_rcp.reload()
+		self.assertEqual(len(closed_rcp.already_posted), 1)
+		self.assertEqual(len(closed_rcp.tobe_posted), 1)
+		closed_rcp.status = "Closed"
+		closed_rcp.flags.ignore_links = True
+		closed_rcp.save(ignore_permissions=True)
+		frappe.db.commit()
+
+		open_rcp.reload()
+		closed_rcp.reload()
+		open_payload = json.dumps([row.as_dict() for row in open_rcp.tobe_posted], default=str)
+		closed_payload = json.dumps([row.as_dict() for row in closed_rcp.tobe_posted], default=str)
+		error_logs_before = frappe.db.count("Error Log")
+		frappe.db.commit()
+
+		results, errors = self._run_concurrent_posting(
+			[(open_rcp.name, open_payload), (closed_rcp.name, closed_payload)]
+		)
+		self.assertEqual(errors, [], msg="concurrent posting raised: {0}".format(errors))
+		self.assertEqual(len(results), 2)
+		for rcp_name, result in results:
+			self.assertNotIn(
+				"<b>Skipped</b>", result, msg="posting skipped for {0}: {1}".format(rcp_name, result)
+			)
+			self.assertNotIn("Deadlock", result)
+			self.assertNotIn("SAVEPOINT", result)
+		frappe.db.commit()
+		self.assertEqual(frappe.db.count("Error Log"), error_logs_before)
+
+		for rcp_name, pending_folio, pending_rsv in (
+			(open_rcp.name, open_pending_folio, open_pending),
+			(closed_rcp.name, closed_pending_folio, closed_pending),
+		):
+			rcp_doc = frappe.get_doc("Inn Room Charge Posting", rcp_name)
+			self.assertEqual(len(rcp_doc.already_posted), 2)
+			self.assertEqual(len(rcp_doc.tobe_posted), 0)
+			self.assertEqual(rcp_doc.already_posted_total, 900000.0)
+			trxs = self._folio_trxs(pending_folio.name)
+			self.assertEqual(len(trxs), 3)
+			self.assertEqual([t.transaction_type for t in trxs].count("Room Charge"), 1)
+			self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+			snapshots = frappe.get_all(
+				"Inn Room Charge Posted",
+				filters={
+					"reservation_id": pending_rsv.name,
+					"parenttype": "Inn Room Charge Posting",
+				},
+				pluck="name",
+			)
+			self.assertEqual(len(snapshots), 1)
+
+	def test_concurrent_same_posting_submits_post_once(self):
+		"""Two simultaneous submits on the same posting serialize on its row lock."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		error_logs_before = frappe.db.count("Error Log")
+		frappe.db.commit()
+		results, errors = self._run_concurrent_posting(
+			[(rcp.name, payload), (rcp.name, payload)]
+		)
+		self.assertEqual(errors, [], msg="concurrent same-posting submit raised: {0}".format(errors))
+		self.assertEqual(len(results), 2)
+		frappe.db.commit()
+		self.assertEqual(frappe.db.count("Error Log"), error_logs_before)
+		trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(trxs), 3)
+		self.assertEqual([t.transaction_type for t in trxs].count("Room Charge"), 1)
+		self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(len(rcp.tobe_posted), 0)
+		self.assertEqual(rcp.already_posted_total, 450000.0)
 
 	def test_legacy_blank_folio_transaction_snapshot_preserved_and_blocks_duplicate(self):
 		"""A legacy snapshot with blank folio_transaction_id is kept and blocks duplicates."""
@@ -1270,6 +1474,85 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertIn("<b>Skipped</b>", fresh_result)
 		self.assertIn("already posted", fresh_result)
 		self.assertEqual(len(self._folio_trxs(folio.name)), 3)
+
+	def _make_write_only_posting_user(self, email):
+		"""Create a user that can write (but not create) the posting; child delete is
+		required to consume pending rows and matches the stock front-office profile."""
+		role_name = "_T163P-PostingWriter"
+		if not frappe.db.exists("Role", role_name):
+			role = frappe.get_doc({"doctype": "Role", "role_name": role_name, "desk_access": 1})
+			role.flags.ignore_permissions = True
+			role.insert(ignore_permissions=True)
+			self._created_roles.append(role.name)
+		existing = frappe.get_all(
+			"Custom DocPerm",
+			filters={"parent": "Inn Room Charge Posting", "role": role_name, "permlevel": 0},
+			pluck="name",
+		)
+		if not existing:
+			perm = frappe.get_doc(
+				{
+					"doctype": "Custom DocPerm",
+					"parent": "Inn Room Charge Posting",
+					"role": role_name,
+					"permlevel": 0,
+					"write": 1,
+					"read": 0,
+					"create": 0,
+					"delete": 1,
+				}
+			)
+			perm.flags.ignore_permissions = True
+			perm.insert(ignore_permissions=True)
+			self._created_custom_perms.append(perm.name)
+		frappe.db.commit()
+		frappe.clear_cache(doctype="Inn Room Charge Posting")
+		return self._make_user(email, ["Hotel Reservation User", role_name])
+
+	def _run_concurrent_posting(self, jobs):
+		"""Run post_room_charges jobs in parallel threads with separate DB connections."""
+		site = frappe.local.site
+		sites_path = frappe.local.sites_path
+		barrier = threading.Barrier(len(jobs))
+		results = []
+		errors = []
+		result_lock = threading.Lock()
+
+		def worker(rcp_name, payload):
+			frappe.init(site=site, sites_path=sites_path)
+			try:
+				frappe.connect(set_admin_as_user=False)
+				frappe.set_user("Administrator")
+				barrier.wait(timeout=30)
+				result = post_room_charges(rcp_name, payload)
+				frappe.db.commit()
+				with result_lock:
+					results.append((rcp_name, result))
+			except Exception:
+				with result_lock:
+					errors.append((rcp_name, traceback.format_exc()))
+				try:
+					frappe.db.rollback()
+				except Exception:
+					pass
+			finally:
+				try:
+					frappe.destroy()
+				except Exception:
+					pass
+
+		threads = [
+			threading.Thread(target=worker, args=job, daemon=True) for job in jobs
+		]
+		for thread in threads:
+			thread.start()
+		for thread in threads:
+			thread.join(timeout=120)
+		self.assertFalse(
+			[thread for thread in threads if thread.is_alive()],
+			msg="concurrent posting threads did not finish",
+		)
+		return results, errors
 
 	def _expected_master_posting_rows(self, gross, breakdown, tax_accounts, tax_breakdowns):
 		"""Reference oracle for what untouched master v1.2.6 posting rows should be."""

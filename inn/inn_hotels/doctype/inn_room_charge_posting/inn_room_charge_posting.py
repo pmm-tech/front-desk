@@ -465,13 +465,12 @@ def _is_snapshot_active(row, charge_type='Room Charge'):
 		trx_id,
 		['name', 'transaction_type', 'is_void', 'parent'],
 		as_dict=True,
-		for_update=True,
 	)
 	if not trx or trx.is_void:
 		return False
 	if (trx.transaction_type or '') != charge_type:
 		return False
-	folio_status = frappe.db.get_value('Inn Folio', trx.parent, 'status', for_update=True)
+	folio_status = frappe.db.get_value('Inn Folio', trx.parent, 'status')
 	if folio_status == 'Cancel':
 		return False
 	return True
@@ -517,8 +516,7 @@ def _is_room_charge_already_posted(
 		         and coalesce(f.status, 'Open') != 'Cancel'
 		       )
 		     )
-		   limit 1
-		   for update""",
+		   limit 1""",
 		(audit_date, reservation_id, room_id, charge_type),
 		as_dict=True,
 	)
@@ -566,15 +564,18 @@ def _log_posting_skipped(context, parent_id, audit_date, exc):
 	frappe.log_error(title=title, message=detail, **log_kwargs)
 
 
-def _require_posting_permission():
-	"""Require the same permission that allows creating a Room Charge Posting today.
+def _require_posting_permission(room_charge_posting_doc):
+	"""Require write permission on the specific posting being posted/retried.
 
-	Only users who can create an Inn Room Charge Posting (currently System Manager
-	and Hotel Manager) may invoke the posting/retry endpoints. Read-only viewers
-	(Accounts Manager, Hotel Reservation User) are denied explicitly before any
-	child transaction or save is attempted.
+	Posting modifies an existing Inn Room Charge Posting and its children (the
+	same write permission that previously guarded the final save), so gate on
+	document-scoped write permission rather than create permission. This keeps
+	roles that could post before (including write-only posting roles) working
+	while read-only viewers are denied before any transaction or save.
 	"""
-	if not frappe.has_permission('Inn Room Charge Posting', 'create'):
+	if not frappe.has_permission(
+		'Inn Room Charge Posting', 'write', doc=room_charge_posting_doc
+	):
 		frappe.throw(
 			frappe._('You do not have permission to post Room Charges.'),
 			frappe.PermissionError,
@@ -604,11 +605,13 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 	when a guard skips a broken reservation/night; the UI offers a "Post Pending
 	Rows" action on Closed documents to retry after correction.
 	"""
-	posting_settings = _load_posting_settings()
+	# Take the single explicit posting-row lock first, before any other read in the
+	# batch. Snapshot, folio, transaction and total reads are non-locking; this lock
+	# only serializes work on this posting, with the idempotency check after it.
 	_lock_posting_row(parent_id)
-	# Lock and load the posting + child rows with a current read (SELECT ... FOR UPDATE)
-	# so two simultaneous retry submits serialize and the second sees the first's state.
-	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id, for_update=True)
+	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
+	_require_posting_permission(room_charge_posting_doc)
+	posting_settings = _load_posting_settings()
 	# Drop stale voided/orphaned snapshots from this document before posting so
 	# they neither block a corrected re-post nor distort already_posted_total.
 	room_charge_posting_doc.already_posted = [
@@ -710,7 +713,6 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 
 @frappe.whitelist()
 def post_individual_room_charges(parent_id, tobe_posted_list):
-	_require_posting_permission()
 	return _run_posting_batch(
 		parent_id, _parse_tobe_posted_list(tobe_posted_list), individual=True
 	)
@@ -718,7 +720,6 @@ def post_individual_room_charges(parent_id, tobe_posted_list):
 
 @frappe.whitelist()
 def post_room_charges(parent_id, tobe_posted_list):
-	_require_posting_permission()
 	return _run_posting_batch(
 		parent_id, _parse_tobe_posted_list(tobe_posted_list), individual=False
 	)
@@ -726,7 +727,7 @@ def post_room_charges(parent_id, tobe_posted_list):
 
 def calculate_already_posted_total(room_charge_posting_id):
 	total = 0.0
-	doc = frappe.get_doc('Inn Room Charge Posting', room_charge_posting_id, for_update=True)
+	doc = frappe.get_doc('Inn Room Charge Posting', room_charge_posting_id)
 	posted = doc.get('already_posted')
 	if len(posted) > 0:
 		for item in posted:
