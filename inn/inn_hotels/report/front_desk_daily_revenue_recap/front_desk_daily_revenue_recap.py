@@ -115,7 +115,8 @@ def execute(filters=None):
 
     dates = list(daterange(from_date, to_date))
 
-    occupancy, arrivals = get_occupancy_and_arrivals(dates)
+    collisions = []
+    occupancy, arrivals = get_occupancy_and_arrivals(dates, collisions=collisions)
     buckets, unmapped = get_money_buckets(
         from_date, to_date, line_map, tax_service_types, group_by
     )
@@ -125,6 +126,8 @@ def execute(filters=None):
     ar_by_date = ar["by_date"]
 
     declare_unmapped(unmapped)
+    if group_by == GROUP_BY_DATE:
+        declare_occupancy_collisions(collisions)
 
     data = []
     totals = new_totals()
@@ -324,13 +327,95 @@ def get_columns(group_by, modes):
     return columns
 
 
-def calculate_room_occupancy_counts(dates, inventory, bookings):
+MAX_COLLISION_WARNING_SAMPLES = 10
+
+COLLISION_DOUBLE_BOOKING = "double_booking"
+COLLISION_DUPLICATE_ROOM = "duplicate_room"
+COLLISION_DUPLICATE_RESERVATION = "duplicate_reservation"
+
+_COLLISION_PRIORITY = {
+    COLLISION_DOUBLE_BOOKING: 0,
+    COLLISION_DUPLICATE_ROOM: 1,
+    COLLISION_DUPLICATE_RESERVATION: 2,
+}
+
+
+def _format_collision(collision):
+    kind = collision.get("kind")
+    business_date = collision.get("business_date")
+    room_id = collision.get("room_id") or "?"
+    ref_name = collision.get("reference_name") or "?"
+    kept_room = collision.get("kept_room_id") or "?"
+    kept_ref = collision.get("kept_reference_name") or "?"
+
+    if kind == COLLISION_DOUBLE_BOOKING:
+        return "{0} room {1} ({2} vs {3})".format(
+            business_date, room_id, ref_name, kept_ref
+        )
+    if kind == COLLISION_DUPLICATE_RESERVATION:
+        return "{0} reservation {1} ({2} vs {3})".format(
+            business_date, ref_name, room_id, kept_room
+        )
+    return "{0} room {1} ({2})".format(business_date, room_id, ref_name)
+
+
+def _summarize_collisions(collisions):
+    double_bookings = [c for c in collisions if c.get("kind") == COLLISION_DOUBLE_BOOKING]
+    dup_rooms = [c for c in collisions if c.get("kind") == COLLISION_DUPLICATE_ROOM]
+    dup_reservations = [
+        c for c in collisions if c.get("kind") == COLLISION_DUPLICATE_RESERVATION
+    ]
+
+    parts = []
+    if double_bookings:
+        parts.append("{0} potential double-booking(s)".format(len(double_bookings)))
+    if dup_reservations:
+        parts.append("{0} same-reservation overlap(s)".format(len(dup_reservations)))
+    if dup_rooms:
+        parts.append("{0} duplicate room segment(s)".format(len(dup_rooms)))
+
+    ordered = sorted(
+        collisions,
+        key=lambda c: (
+            _COLLISION_PRIORITY.get(c.get("kind"), 9),
+            str(c.get("business_date") or ""),
+            str(c.get("room_id") or ""),
+            str(c.get("reference_name") or ""),
+        ),
+    )
+    samples = [_format_collision(c) for c in ordered[:MAX_COLLISION_WARNING_SAMPLES]]
+    extra = len(ordered) - len(samples)
+    sample_text = "; ".join(samples)
+    if extra > 0:
+        sample_text += "; ... and {0} more".format(extra)
+
+    summary = "{0} overlapping sold booking segment(s) deduplicated ({1}): {2}".format(
+        len(collisions), ", ".join(parts), sample_text
+    )
+    return summary, bool(double_bookings)
+
+
+def log_occupancy_collisions(collisions):
+    if not collisions:
+        return
+    summary, _has_double_booking = _summarize_collisions(collisions)
+    frappe.logger("inn").warning(
+        "%s: %s",
+        REPORT_NAME,
+        summary,
+    )
+
+
+def calculate_room_occupancy_counts(dates, inventory, bookings, collisions=None):
     """Calculate daily room occupancy counts with defensive deduplication.
 
     Protects against duplicate counting when multiple bookings exist for
     the same physical room or reservation on the same business date (e.g. from
     overlapping room move segments).
     Ensures room_nights_sold never exceeds physical inventory.
+    Logs a warning (and records details into ``collisions`` when provided)
+    whenever sold booking segments are suppressed, distinguishing genuine
+    different-reservation double-bookings from same-reservation overlaps.
     """
     occupancy = {
         business_date: {
@@ -351,10 +436,12 @@ def calculate_room_occupancy_counts(dates, inventory, bookings):
 
     first, last = dates[0], dates[-1]
 
-    # Track seen (date, room_id) and (date, reference_name) to avoid double counting
-    seen_sold_rooms = {d: set() for d in dates}
-    seen_sold_reservations = {d: set() for d in dates}
+    # Track seen (date, room_id) -> reference_name and (date, reference_name) -> room_id
+    # to avoid double counting while preserving context for collision warnings.
+    seen_sold_rooms = {d: {} for d in dates}
+    seen_sold_reservations = {d: {} for d in dates}
     seen_ooo_rooms = {d: set() for d in dates}
+    detected_collisions = []
 
     # Sort bookings to prioritize 'Stayed' over 'Finished' over others
     def booking_sort_key(b):
@@ -401,18 +488,50 @@ def calculate_room_occupancy_counts(dates, inventory, bookings):
             elif availability == ROOM_SOLD and status in SOLD_BOOKING_STATUSES:
                 # Deduplicate by physical room and reservation
                 if room_id and room_id in seen_sold_rooms[business_date]:
+                    kept_ref = seen_sold_rooms[business_date][room_id]
+                    kind = (
+                        COLLISION_DOUBLE_BOOKING
+                        if ref_name and kept_ref and ref_name != kept_ref
+                        else COLLISION_DUPLICATE_ROOM
+                    )
+                    detected_collisions.append(
+                        {
+                            "business_date": business_date,
+                            "kind": kind,
+                            "room_id": room_id,
+                            "reference_name": ref_name,
+                            "kept_room_id": room_id,
+                            "kept_reference_name": kept_ref,
+                        }
+                    )
                     continue
                 if ref_name and ref_name in seen_sold_reservations[business_date]:
+                    kept_room = seen_sold_reservations[business_date][ref_name]
+                    detected_collisions.append(
+                        {
+                            "business_date": business_date,
+                            "kind": COLLISION_DUPLICATE_RESERVATION,
+                            "room_id": room_id,
+                            "reference_name": ref_name,
+                            "kept_room_id": kept_room,
+                            "kept_reference_name": ref_name,
+                        }
+                    )
                     continue
 
                 if room_id:
-                    seen_sold_rooms[business_date].add(room_id)
+                    seen_sold_rooms[business_date][room_id] = ref_name
                 if ref_name:
-                    seen_sold_reservations[business_date].add(ref_name)
+                    seen_sold_reservations[business_date][ref_name] = room_id
 
                 # Room nights sold can never exceed physical inventory.
                 if bucket["room_nights_sold"] < bucket["rooms_inventory"]:
                     bucket["room_nights_sold"] += 1
+
+    if detected_collisions:
+        if collisions is not None:
+            collisions.extend(detected_collisions)
+        log_occupancy_collisions(detected_collisions)
 
     for business_date, bucket in occupancy.items():
         bucket["rooms_available"] = max(
@@ -429,7 +548,7 @@ def calculate_room_occupancy_counts(dates, inventory, bookings):
 # ---------------------------------------------------------------------------
 # Occupancy and arrivals
 # ---------------------------------------------------------------------------
-def get_occupancy_and_arrivals(dates):
+def get_occupancy_and_arrivals(dates, collisions=None):
     # Keep room counts as ints: the columns are Int-typed.
     inventory = int(frappe.db.sql("select count(*) from `tabInn Room`")[0][0] or 0)
 
@@ -445,7 +564,9 @@ def get_occupancy_and_arrivals(dates):
         as_dict=True,
     )
 
-    occupancy = calculate_room_occupancy_counts(dates, inventory, bookings)
+    occupancy = calculate_room_occupancy_counts(
+        dates, inventory, bookings, collisions=collisions
+    )
 
     arrivals = {business_date: empty_arrivals() for business_date in dates}
 
@@ -631,6 +752,17 @@ def declare_unmapped(unmapped):
             title=_("Unmapped transaction types"),
             indicator="orange",
         )
+
+
+def declare_occupancy_collisions(collisions):
+    if not collisions:
+        return
+    summary, has_double_booking = _summarize_collisions(collisions)
+    frappe.msgprint(
+        msg=_("Room-night deduplication warning: {0}").format(summary),
+        title=_("Overlapping room bookings deduplicated"),
+        indicator="red" if has_double_booking else "orange",
+    )
 
 
 def get_ar_movement(dates, from_date, to_date):
