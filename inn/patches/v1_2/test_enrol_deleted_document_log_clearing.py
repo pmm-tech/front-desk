@@ -7,7 +7,11 @@ and requirements.txt packaging compatibility.
 from __future__ import unicode_literals
 
 import os
+import sys
+import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 import frappe
 from frappe.core.doctype.log_settings.log_settings import _supports_log_clearing
@@ -67,16 +71,35 @@ class TestEnrolDeletedDocumentLogClearing(unittest.TestCase):
 		self.assertEqual(hook_map["Deleted Document"][-1], 180)
 		self.assertTrue(_supports_log_clearing("Deleted Document"))
 
-	def test_patch_enrols_deleted_document_with_180_days(self):
+	def test_patch_enrols_deleted_document_with_180_days_idempotently(self):
 		self._remove_deleted_document_row()
+		other_before = {
+			row.ref_doctype: row.days
+			for row in frappe.get_doc("Log Settings").logs_to_clear
+			if row.ref_doctype != "Deleted Document"
+		}
 
-		changed = patch_mod.execute()
-		self.assertTrue(changed)
+		first_run = patch_mod.execute()
+		second_run = patch_mod.execute()
+		self.assertTrue(first_run)
+		self.assertFalse(second_run)
 
 		doc = frappe.get_doc("Log Settings")
 		matches = [r for r in doc.logs_to_clear if r.ref_doctype == "Deleted Document"]
 		self.assertEqual(len(matches), 1)
 		self.assertEqual(matches[0].days, 180)
+
+		other_after = {
+			row.ref_doctype: row.days
+			for row in doc.logs_to_clear
+			if row.ref_doctype != "Deleted Document"
+		}
+		for doctype, days in other_before.items():
+			self.assertEqual(
+				other_after.get(doctype),
+				days,
+				"Log Settings retention for {0} must remain unchanged".format(doctype),
+			)
 
 	def test_patch_is_idempotent_and_preserves_custom_retention(self):
 		self._remove_deleted_document_row()
@@ -131,8 +154,39 @@ class TestPackagingRequirements(unittest.TestCase):
 				"requirements.txt must not declare frappe as a pip dependency: {0}".format(line),
 			)
 
-	def test_setup_py_ignores_comments_and_blank_lines(self):
+	def _exec_setup_py(self, cwd):
 		setup_path = os.path.join(self._repo_root(), "setup.py")
 		with open(setup_path) as handle:
 			source = handle.read()
-		self.assertIn("startswith('#')", source)
+		captured = {}
+
+		def fake_setup(**kwargs):
+			captured.update(kwargs)
+
+		fake_setuptools = types.ModuleType("setuptools")
+		fake_setuptools.setup = fake_setup
+		fake_setuptools.find_packages = lambda *args, **kwargs: ["inn"]
+
+		orig_cwd = os.getcwd()
+		try:
+			os.chdir(cwd)
+			with patch.dict(sys.modules, {"setuptools": fake_setuptools}):
+				exec(compile(source, setup_path, "exec"), {"__name__": "__main__"})
+		finally:
+			os.chdir(orig_cwd)
+		return captured
+
+	def test_setup_py_parses_repo_requirements_without_comments_or_frappe(self):
+		captured = self._exec_setup_py(self._repo_root())
+		self.assertEqual(captured.get("name"), "inn")
+		self.assertEqual(captured.get("install_requires"), [])
+
+	def test_setup_py_ignores_comments_and_blank_lines_while_keeping_real_deps(self):
+		with tempfile.TemporaryDirectory() as tmpdir:
+			os.makedirs(os.path.join(tmpdir, "inn"))
+			with open(os.path.join(tmpdir, "inn", "__init__.py"), "w") as handle:
+				handle.write("__version__ = '1.2.7'\n")
+			with open(os.path.join(tmpdir, "requirements.txt"), "w") as handle:
+				handle.write("# frappe installed via bench init\n\n  # indented comment\nrequests>=2.0\n  \n")
+			captured = self._exec_setup_py(tmpdir)
+		self.assertEqual(captured.get("install_requires"), ["requests>=2.0"])
