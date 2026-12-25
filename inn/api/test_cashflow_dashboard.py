@@ -19,7 +19,7 @@ from inn.inn_hotels.cashflow.test_engine import (
 	_make_folio,
 	_period_entry,
 )
-from inn.inn_hotels.cashflow.svg_renderer import build_export_view
+from inn.inn_hotels.cashflow.svg_renderer import build_donut_model, build_export_view
 from inn.inn_hotels.doctype.inn_cashflow_bucket.test_inn_cashflow_bucket import (
 	_ensure_company,
 	_ensure_test_user,
@@ -642,6 +642,44 @@ class TestCashflowDashboardApi(unittest.TestCase):
 					ignore_permissions=True,
 				)
 
+	def test_donut_model_missing_opening_uses_outflow_breakdown(self):
+		payload = {
+			"reconciliation": {
+				"has_opening_anchor": False,
+				"opening_balance": None,
+				"total_cash_available": None,
+				"expected_sisa_saldo": None,
+			},
+			"outflows": {
+				"buckets": [
+					{
+						"bucket_name": "Salary & Payroll",
+						"total_amount": 400,
+						"color_hex": "#4F46E5",
+					},
+					{
+						"bucket_name": "Utilities & Building",
+						"total_amount": 600,
+						"color_hex": "#0EA5E9",
+					},
+				]
+			},
+		}
+		model = build_donut_model(payload)
+		self.assertTrue(model["missing_opening"])
+		self.assertFalse(model["is_deficit"])
+		self.assertEqual(model["title"], "Pembagian Total Pengeluaran")
+		self.assertEqual(model["chip_text"], "—")
+		self.assertEqual(model["label"], "TOTAL PENGELUARAN")
+		self.assertEqual(model["total"], 1000)
+		self.assertEqual(len(model["slices"]), 2)
+		self.assertEqual([item["label"] for item in model["legend"]], [
+			"Salary & Payroll",
+			"Utilities & Building",
+		])
+		self.assertAlmostEqual(model["slices"][0]["pct"], 40.0)
+		self.assertAlmostEqual(model["legend"][1]["pct"], 60.0)
+
 	def test_missing_opening_balance_is_provisional_and_not_zero(self):
 		jun = _period_entry(
 			self.company,
@@ -671,6 +709,20 @@ class TestCashflowDashboardApi(unittest.TestCase):
 				"Opening bank & cash balance is missing",
 				payload["period"]["banner_reason"],
 			)
+			view = build_export_view(payload)
+			self.assertEqual(view["donut_title"], "Pembagian Total Pengeluaran")
+			self.assertEqual(view["donut_chip_text"], "—")
+			self.assertIn('aria-label="Pembagian Total Pengeluaran"', view["donut_svg"])
+			self.assertIn("TOTAL PENGELUARAN", view["donut_svg"])
+			self.assertNotIn("TOTAL DANA", view["donut_svg"])
+			self.assertTrue(
+				all(item["label"] != "Sisa Saldo" for item in view["donut_legend"])
+			)
+			html = frappe.render_template(
+				"templates/cashflow/executive_cashflow_pdf.html", view
+			)
+			self.assertIn("Pembagian Total Pengeluaran", html)
+			self.assertIn("—", html)
 		finally:
 			if frappe.db.exists("Inn Cashflow Period Entry", jun.name):
 				frappe.delete_doc(

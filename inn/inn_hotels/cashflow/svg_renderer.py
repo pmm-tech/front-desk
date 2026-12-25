@@ -390,6 +390,14 @@ def build_donut_model(payload):
 	buckets = outflows.get("buckets") if isinstance(outflows.get("buckets"), list) else []
 	sisa_value = to_number_or_none(recon.get("expected_sisa_saldo"))
 	available = to_number_or_none(recon.get("total_cash_available"))
+	# Without a valid opening anchor the total-funds denominator is unknown.
+	# Present an outflow-only breakdown labelled Total Pengeluaran rather than
+	# showing the outflow subtotal as 100% of "TOTAL DANA".
+	missing_opening = (
+		recon.get("has_opening_anchor") is False
+		or available is None
+		or sisa_value is None
+	)
 
 	slices = []
 	for index, bucket in enumerate(buckets):
@@ -407,7 +415,7 @@ def build_donut_model(payload):
 					"is_sisa": False,
 				}
 			)
-	if sisa_value is not None and sisa_value > 0:
+	if not missing_opening and sisa_value is not None and sisa_value > 0:
 		slices.append(
 			{
 				"label": "Sisa Saldo",
@@ -419,7 +427,12 @@ def build_donut_model(payload):
 		)
 
 	denominator = sum(slice["amount"] for slice in slices)
-	if denominator <= 0 and available is not None and available > 0:
+	if (
+		not missing_opening
+		and denominator <= 0
+		and available is not None
+		and available > 0
+	):
 		denominator = available
 	for slice in slices:
 		slice["pct"] = (slice["amount"] / denominator * 100.0) if denominator > 0 else 0.0
@@ -440,7 +453,7 @@ def build_donut_model(payload):
 				"is_sisa": False,
 			}
 		)
-	if sisa_value is not None and sisa_value >= 0:
+	if not missing_opening and sisa_value is not None and sisa_value >= 0:
 		legend.append(
 			{
 				"label": "Sisa Saldo",
@@ -451,7 +464,7 @@ def build_donut_model(payload):
 				"is_sisa": True,
 			}
 		)
-	if sisa_value is not None and sisa_value < 0:
+	if not missing_opening and sisa_value is not None and sisa_value < 0:
 		legend.append(
 			{
 				"label": "Sisa Saldo",
@@ -464,13 +477,34 @@ def build_donut_model(payload):
 			}
 		)
 
-	is_deficit = sisa_value is not None and sisa_value < 0
+	is_deficit = (
+		not missing_opening and sisa_value is not None and sisa_value < 0
+	)
+	show_outflows_only = missing_opening or is_deficit
+	title = (
+		"Pembagian Total Pengeluaran"
+		if show_outflows_only
+		else "Pembagian TOTAL Dana"
+	)
+	subtitle = (
+		"Saldo awal belum tersedia — persentase terhadap total dana tidak dapat dihitung; grafik menampilkan komposisi total pengeluaran."
+		if missing_opening
+		else (
+			"Pengeluaran melebihi dana tersedia; grafik menampilkan komposisi Total Pengeluaran."
+			if is_deficit
+			else "Persentase setiap bucket dan sisa saldo terhadap total dana."
+		)
+	)
 	return {
 		"slices": slices,
 		"legend": legend,
 		"denominator": denominator,
 		"is_deficit": is_deficit,
-		"label": "TOTAL PENGELUARAN" if is_deficit else "TOTAL DANA",
+		"missing_opening": missing_opening,
+		"title": title,
+		"subtitle": subtitle,
+		"chip_text": "—" if missing_opening else "100%",
+		"label": "TOTAL PENGELUARAN" if show_outflows_only else "TOTAL DANA",
 		"total": denominator,
 	}
 
@@ -490,7 +524,7 @@ def build_donut_chart_svg(payload, size=170):
 	circumference = 2 * math.pi * radius
 
 	parts = [
-		f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}" role="img" aria-label="Pembagian Total Dana" font-family="{FONT_STACK}">',
+		f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}" role="img" aria-label="{_attr(model["title"])}" font-family="{FONT_STACK}">',
 		f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="none" stroke="#E2E8F0" stroke-width="{stroke_width:.1f}" />',
 	]
 
@@ -648,11 +682,9 @@ def build_export_view(payload):
 		"donut_svg": build_donut_chart_svg(payload),
 		"donut_legend": donut_legend,
 		"donut_is_deficit": donut_model["is_deficit"],
-		"donut_subtitle": (
-			"Pengeluaran melebihi dana tersedia; grafik menampilkan komposisi Total Pengeluaran."
-			if donut_model["is_deficit"]
-			else "Persentase setiap bucket dan sisa saldo terhadap total dana."
-		),
+		"donut_title": donut_model["title"],
+		"donut_subtitle": donut_model["subtitle"],
+		"donut_chip_text": donut_model["chip_text"],
 		"flow_svg": build_flow_chart_svg(payload),
 		"expected_sisa_text": format_idr(recon.get("expected_sisa_saldo")),
 		"actual_closing_text": format_idr(recon.get("actual_closing_balance")),
