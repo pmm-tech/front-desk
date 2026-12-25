@@ -4,15 +4,57 @@
 
 from __future__ import unicode_literals
 import argparse
+import datetime
 import sys
 import frappe
 from frappe.utils import get_datetime, getdate
 
 
+def _normalize_dt(value):
+    """Normalize a creation timestamp (str, naive datetime, or tz-aware datetime) to naive datetime.
+
+    Frappe/MariaDB stores `creation` as naive site-local `datetime(6)`. Stripping `tzinfo`
+    on tz-aware inputs prevents `TypeError` when callers mix naive and offset-aware values.
+    """
+    if not value:
+        return None
+    dt = get_datetime(value)
+    if dt is not None and dt.tzinfo is not None:
+        dt = dt.replace(tzinfo=None)
+    return dt
+
+
+def _coalesce_changes(changes):
+    """Collapse multiple updates to the same (booking_name, field) into a single net change.
+
+    Preserves the original pre-repair `old_value` from the first change and the final
+    `new_value` / `reason` from the last change, dropping no-ops where final == original.
+    """
+    coalesced = []
+    index_by_key = {}
+
+    for c in changes:
+        key = (c["name"], c["field"])
+        if key not in index_by_key:
+            index_by_key[key] = len(coalesced)
+            coalesced.append(dict(c))
+        else:
+            existing = coalesced[index_by_key[key]]
+            existing["new_value"] = c["new_value"]
+            existing["reason"] = c["reason"]
+
+    return [c for c in coalesced if str(c["old_value"]) != str(c["new_value"])]
+
+
 def plan_room_booking_repair(bookings_by_res, moves):
     """Pure helper that plans the repairs for room move overlaps.
 
-    Returns a list of change dictionaries:
+    Assumes standard `create_move_room_by_reservation` insert order
+    (`old_booking.creation <= move.creation <= new_booking.creation`) when both
+    timestamps are present, with a fallback for late-recorded manual moves where the
+    new booking was created manually before `Inn Move Room` was inserted.
+
+    Returns a deduplicated list of change dictionaries (at most one per `(name, field)`):
     [{
         'name': booking_name,
         'reservation_id': res_id,
@@ -26,89 +68,141 @@ def plan_room_booking_repair(bookings_by_res, moves):
     changes = []
     processed_bookings = set()
 
-    # Pass 1: Correlate with historical Inn Move Room records
-    for move in moves:
+    # Group moves per reservation in deterministic chronological order so we can
+    # upper-bound `new_room` matching by the next move's creation timestamp and track
+    # prior departures from a room in A->B->A / A->B->C->B ping-pong sequences.
+    moves_by_res = {}
+    for idx, move in enumerate(moves):
         res_id = move.get("reservation_id")
-        old_room = move.get("old_room_id")
-        new_room = move.get("new_room")
-        move_date_raw = move.get("arrival") or move.get("creation")
-        if not move_date_raw:
-            continue
-        move_date = getdate(move_date_raw)
-        move_creation = get_datetime(move.get("creation")) if move.get("creation") else None
+        moves_by_res.setdefault(res_id, []).append((idx, move))
 
+    for res_id in moves_by_res:
+        moves_by_res[res_id].sort(
+            key=lambda item: (
+                _normalize_dt(item[1].get("creation")) or datetime.datetime.min,
+                str(item[1].get("name") or ""),
+                item[0],
+            )
+        )
+
+    # Pass 1: Correlate with historical Inn Move Room records
+    for res_id, indexed_moves in moves_by_res.items():
+        res_moves = [m for _, m in indexed_moves]
         res_bookings = bookings_by_res.get(res_id, [])
+        last_depart_by_room = {}
 
-        # Check old room bookings (only segments that existed at or before the move;
-        # prevents an earlier A->B move from canceling/truncating a later B->A booking).
-        for b in res_bookings:
-            if b.get("room_id") == old_room and b.get("status") != "Canceled":
-                b_creation = get_datetime(b.get("creation")) if b.get("creation") else None
-                if move_creation and b_creation and b_creation > move_creation:
-                    continue
-                b_start = getdate(b.get("start"))
-                b_end = getdate(b.get("end"))
+        for move_idx, move in enumerate(res_moves):
+            old_room = move.get("old_room_id")
+            new_room = move.get("new_room")
+            move_date_raw = move.get("arrival") or move.get("creation")
+            if not move_date_raw:
+                continue
+            move_date = getdate(move_date_raw)
+            move_creation = _normalize_dt(move.get("creation"))
+            next_move_creation = (
+                _normalize_dt(res_moves[move_idx + 1].get("creation"))
+                if move_idx + 1 < len(res_moves)
+                else None
+            )
 
-                if b_start <= move_date < b_end:
-                    if move_date == b_start:
-                        # Same-day move: guest spent 0 nights in old room
-                        if b.get("status") != "Canceled":
-                            changes.append({
-                                "name": b.get("name"),
-                                "reservation_id": res_id,
-                                "room_id": old_room,
-                                "field": "status",
-                                "old_value": b.get("status"),
-                                "new_value": "Canceled",
-                                "reason": "same_day_cancellation",
-                            })
-                            b["status"] = "Canceled"
-                        if b_end != move_date:
-                            changes.append({
-                                "name": b.get("name"),
-                                "reservation_id": res_id,
-                                "room_id": old_room,
-                                "field": "end",
-                                "old_value": str(b_end),
-                                "new_value": str(move_date),
-                                "reason": "same_day_cancellation",
-                            })
-                            b["end"] = move_date
-                    else:
-                        # Mid-stay move: truncate end to move_date
-                        if b.get("status") != "Finished":
-                            changes.append({
-                                "name": b.get("name"),
-                                "reservation_id": res_id,
-                                "room_id": old_room,
-                                "field": "status",
-                                "old_value": b.get("status"),
-                                "new_value": "Finished",
-                                "reason": "mid_stay_truncation",
-                            })
-                            b["status"] = "Finished"
-                        if b_end != move_date:
-                            changes.append({
-                                "name": b.get("name"),
-                                "reservation_id": res_id,
-                                "room_id": old_room,
-                                "field": "end",
-                                "old_value": str(b_end),
-                                "new_value": str(move_date),
-                                "reason": "mid_stay_truncation",
-                            })
-                            b["end"] = move_date
+            # Check old room bookings (only segments that existed at or before the move;
+            # prevents an earlier A->B move from canceling/truncating a later B->A booking).
+            for b in res_bookings:
+                if b.get("room_id") == old_room and b.get("status") != "Canceled":
+                    b_creation = _normalize_dt(b.get("creation"))
+                    if move_creation and b_creation and b_creation > move_creation:
+                        continue
+                    b_start = getdate(b.get("start"))
+                    b_end = getdate(b.get("end"))
 
-                    processed_bookings.add(b.get("name"))
+                    if b_start <= move_date < b_end:
+                        if move_date == b_start:
+                            # Same-day move: guest spent 0 nights in old room
+                            if b.get("status") != "Canceled":
+                                changes.append({
+                                    "name": b.get("name"),
+                                    "reservation_id": res_id,
+                                    "room_id": old_room,
+                                    "field": "status",
+                                    "old_value": b.get("status"),
+                                    "new_value": "Canceled",
+                                    "reason": "same_day_cancellation",
+                                })
+                                b["status"] = "Canceled"
+                            if b_end != move_date:
+                                changes.append({
+                                    "name": b.get("name"),
+                                    "reservation_id": res_id,
+                                    "room_id": old_room,
+                                    "field": "end",
+                                    "old_value": str(b_end),
+                                    "new_value": str(move_date),
+                                    "reason": "same_day_cancellation",
+                                })
+                                b["end"] = move_date
+                        else:
+                            # Mid-stay move: truncate end to move_date
+                            if b.get("status") != "Finished":
+                                changes.append({
+                                    "name": b.get("name"),
+                                    "reservation_id": res_id,
+                                    "room_id": old_room,
+                                    "field": "status",
+                                    "old_value": b.get("status"),
+                                    "new_value": "Finished",
+                                    "reason": "mid_stay_truncation",
+                                })
+                                b["status"] = "Finished"
+                            if b_end != move_date:
+                                changes.append({
+                                    "name": b.get("name"),
+                                    "reservation_id": res_id,
+                                    "room_id": old_room,
+                                    "field": "end",
+                                    "old_value": str(b_end),
+                                    "new_value": str(move_date),
+                                    "reason": "mid_stay_truncation",
+                                })
+                                b["end"] = move_date
 
-        # Check new room bookings (restore start date if backdated to reservation arrival).
-        # Only match bookings created at or after the move so a later B->A move cannot
-        # push an earlier A booking's start date forward (or past its end date).
-        for b in res_bookings:
-            if b.get("room_id") == new_room and b.get("status") != "Canceled":
-                b_creation = get_datetime(b.get("creation")) if b.get("creation") else None
-                if move_creation and b_creation and b_creation < move_creation:
-                    continue
+                        processed_bookings.add(b.get("name"))
+
+            if old_room and move_creation is not None:
+                last_depart_by_room[old_room] = move_creation
+
+            # Check new room bookings (restore start date if backdated to reservation arrival).
+            # Primary match: bookings in `new_room` created in `[move_creation, next_move_creation)`
+            # so neither an earlier stay in `new_room` (A->B->A) nor a later re-entry into
+            # `new_room` (A->B->C->B) is matched by this move.
+            new_room_candidates = [
+                b for b in res_bookings
+                if b.get("room_id") == new_room and b.get("status") != "Canceled"
+            ]
+            matched_new_bookings = []
+            for b in new_room_candidates:
+                b_creation = _normalize_dt(b.get("creation"))
+                if move_creation and b_creation:
+                    if b_creation < move_creation:
+                        continue
+                    if next_move_creation and b_creation >= next_move_creation:
+                        continue
+                matched_new_bookings.append(b)
+
+            # Fallback for late-recorded manual moves: if staff manually created the new-room
+            # booking before inserting `Inn Move Room`, `matched_new_bookings` is empty. Match
+            # a pre-move booking in `new_room` only if it was created strictly after the last
+            # departure from `new_room` (so prior ping-pong visits are never touched).
+            if not matched_new_bookings and move_creation is not None:
+                last_depart = last_depart_by_room.get(new_room)
+                for b in new_room_candidates:
+                    b_creation = _normalize_dt(b.get("creation"))
+                    if b_creation is None or b_creation >= move_creation:
+                        continue
+                    if last_depart is not None and b_creation <= last_depart:
+                        continue
+                    matched_new_bookings.append(b)
+
+            for b in matched_new_bookings:
                 b_start = getdate(b.get("start"))
                 b_end = getdate(b.get("end")) if b.get("end") else None
                 if b_start < move_date and (b_end is None or move_date <= b_end):
@@ -125,7 +219,8 @@ def plan_room_booking_repair(bookings_by_res, moves):
                     processed_bookings.add(b.get("name"))
 
     # Pass 2: Secondary sweep for any remaining multi-segment overlaps
-    for res_id, res_bookings in bookings_by_res.items():
+    for res_id in sorted(bookings_by_res.keys()):
+        res_bookings = bookings_by_res[res_id]
         active_segments = [
             b for b in res_bookings
             if b.get("room_availability") == "Room Sold" and b.get("status") in ("Stayed", "Finished")
@@ -133,8 +228,14 @@ def plan_room_booking_repair(bookings_by_res, moves):
         if len(active_segments) <= 1:
             continue
 
-        # Sort segments chronologically
-        active_segments.sort(key=lambda x: (getdate(x.get("start")), str(x.get("creation", ""))))
+        # Sort segments chronologically with deterministic name tiebreaker
+        active_segments.sort(
+            key=lambda x: (
+                getdate(x.get("start")),
+                _normalize_dt(x.get("creation")) or datetime.datetime.min,
+                str(x.get("name") or ""),
+            )
+        )
 
         for i in range(len(active_segments) - 1):
             cur = active_segments[i]
@@ -183,7 +284,7 @@ def plan_room_booking_repair(bookings_by_res, moves):
                         })
                         cur["end"] = nxt_start
 
-    return changes
+    return _coalesce_changes(changes)
 
 
 def execute(dry_run=False):
@@ -204,7 +305,7 @@ def execute(dry_run=False):
     moves = frappe.db.sql("""
         SELECT name, reservation_id, old_room_id, new_room, arrival, departure, creation
         FROM `tabInn Move Room`
-        ORDER BY creation ASC
+        ORDER BY creation ASC, name ASC
     """, as_dict=True)
 
     print("Found {0} Inn Move Room records to analyze.".format(len(moves)))
@@ -214,7 +315,7 @@ def execute(dry_run=False):
         SELECT name, reference_name, room_id, start, end, room_availability, status, creation
         FROM `tabInn Room Booking`
         WHERE reference_type = 'Inn Reservation'
-        ORDER BY start ASC, creation ASC
+        ORDER BY start ASC, creation ASC, name ASC
     """, as_dict=True)
 
     bookings_by_res = {}
