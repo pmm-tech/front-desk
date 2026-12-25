@@ -45,6 +45,20 @@ uses:
 * `current_ytd_provisional`: fiscal-year start through today when no Closed
   entry exists.
 
+**Partial-month default range and manual lines:** manual lines are never
+prorated. Both inflow and outflow manual-line queries include a manual line only
+when its owning period entry is fully contained in the requested range
+(`period_start >= from_date AND period_end <= to_date`). Custom and drilldown
+ranges are month-aligned, so all fully covered months' manual lines are
+included. The only partial-month range the API can produce is the default
+`current_ytd_provisional` fallback when today is not the last day of the month:
+GL and folio data run through today's exact date, while manual lines belonging
+to the partial current month are excluded (enough earlier full months'
+manual lines are included). If today is month-end, the current month's period
+entry is fully contained and its manual lines are included. The engine's
+`require_full_months=False` flag is used only for these default summary ranges;
+direct engine calls default to rejecting non-month-aligned ranges.
+
 ## Common value conventions
 
 * `schema_version`: string, currently `"1.0"`.
@@ -112,7 +126,7 @@ Every response now carries the same key set built by
 | `non_cash_by_mode` | object | `{mode_of_payment: amount}` configured non-cash credits |
 | `late_ota_and_manual_inflows` | number | manual Inflow lines from period entries |
 | `total_cash_in` | number | `front_desk_cash_collected + late_ota_and_manual_inflows` |
-| `manual_inflow_lines` | object[] | see row shape below |
+| `manual_inflow_lines` | object[] | lines from period entries fully contained in the range; see row shape below |
 | `unmapped_transaction_types` | string[] | folio charge types without a revenue mapping |
 
 `manual_inflow_lines[]` rows:
@@ -160,35 +174,60 @@ historical ranges stay auditable. Period Closing Voucher entries (`voucher_type
 column), cancelled entries and opening entries are excluded from both outflow
 totals and the unmapped guard.
 
+Bucket `manual_lines[]` rows and `manual_amount` use the same full-containment
+rule as manual inflows: an entry's manual lines appear only when the entry's
+`period_start`/`period_end` lie inside the range.
+
 ### `reconciliation`
 
 | Field | Type | Null? | Notes |
 |---|---|---|---|
-| `opening_balance` | number | yes | first period opening bank & cash; `null` when a Closed/anchored first entry has a missing balance; `0.0` only when no period entry exists at all |
-| `total_cash_available` | number | yes | `opening_balance + inflows.total_cash_in`; `null` when opening is missing |
+| `opening_balance` | number | yes | see the exact first-month rules below |
+| `total_cash_available` | number | yes | `opening_balance + inflows.total_cash_in`; `null` when `opening_balance` is `null` (first-month entry has a missing opening) |
 | `total_outflows` | number | no | mirrors `outflows.total_outflows` |
-| `expected_sisa_saldo` | number | yes | `total_cash_available - total_outflows`; `null` when opening is missing |
-| `expected_sisa_saldo_pct` | number | yes | expected closing as % of available cash; `null` when unavailable |
-| `actual_closing_balance` | number | yes | last period closing bank & cash; `null` when last month is Draft/missing or a Closed entry's closing balance is missing |
-| `selisih_unrecorded` | number | yes | `actual_closing_balance - expected_sisa_saldo`; `null` when either side is unavailable |
+| `expected_sisa_saldo` | number | yes | `total_cash_available - total_outflows`; `null` when `total_cash_available` is `null` |
+| `expected_sisa_saldo_pct` | number | yes | `safe_percentage(expected_sisa_saldo, total_cash_available)`; `null` when `total_cash_available` is `null` (otherwise `0.0` when the denominator is `<= 0`) |
+| `actual_closing_balance` | number | yes | last-month closing bank & cash only when the last-month entry exists, is `Closed`, and has a known (non-zero, non-null) closing; otherwise `null` |
+| `selisih_unrecorded` | number | yes | `actual_closing_balance - expected_sisa_saldo`; `null` when either side is unavailable. Can be non-null while `reconciliation_status == "provisional"` (for example, a missing/Draft middle month with valid first opening and last Closed closing). |
 | `reconciliation_tolerance` | number | no | settings tolerance in IDR |
 | `reconciliation_status` | string | no | `reconciled` (`abs(selisih) <= tolerance`), `variance`, or `provisional` |
 | `is_provisional` | boolean | no | true unless every month is Closed and both anchors are present/known and boundary aligned |
-| `has_opening_anchor` | boolean | no | true when first month has an entry with a known opening balance |
-| `has_closing_anchor` | boolean | no | true when last month is Closed with a known closing balance |
+| `has_opening_anchor` | boolean | no | true when the first month has an entry whose opening balance is known/non-zero; the entry may be Draft, in which case `opening_balance` is still returned and the period is provisional from the Draft month itself |
+| `has_closing_anchor` | boolean | no | true only when the last month is `Closed` with a known/non-zero closing balance (a Draft closing or missing closing is not an anchor) |
 | `provisional_reasons` | string[] | no | mirrors `period.provisional_reasons` |
 | `banner_reason` | string | no | mirrors `period.banner_reason` |
 
+**Exact `opening_balance` rules (first month of the range):**
+
+1. **No period entry exists for the first month** (`first_entry is None`):
+   `opening_balance` is the legacy fallback `0.0`, `has_opening_anchor` is
+   false, and the period is provisional (`open_or_missing_months` includes that
+   month with `"No period entry exists for ..."`). `total_cash_available`,
+   `expected_sisa_saldo`, and the percentage are still calculated from `0.0 +
+   inflows.total_cash_in`; this applies even if later months have entries.
+2. **First-month entry exists and its opening is known/non-zero**
+   (`abs(opening) > 0.005`): `opening_balance` is `flt(opening_bank_cash)` and
+   `has_opening_anchor` is true. This does not depend on `status`: a Draft
+   first-month entry still contributes its entered opening, while the period
+   remains provisional because that month is not Closed.
+3. **First-month entry exists but its opening is missing** (`null` or `0`, i.e.
+   `abs(value) <= 0.005`): `opening_balance` is `null`, `has_opening_anchor` is
+   false, `total_cash_available`, `expected_sisa_saldo`, and
+   `expected_sisa_saldo_pct` are `null`, and the period is provisional with an
+   opening-missing reason regardless of whether the entry is Draft or Closed.
+
 **Missing bank balances:** Frappe stores the Currency fields
 `opening_bank_cash` and `actual_closing_bank_cash` as `NOT NULL` with a `0`
-default. A `0` (or raw `null` in pure unit inputs) on a Closed anchor is treated
-as *missing*, never as a real Rp 0 anchor. Such a period is provisional and
-surfaces a clear reason in `period.provisional_reasons`,
-`period.banner_reason`, and the mirror fields on `reconciliation` (for example
-`"Closing bank & cash balance is missing for Closed period 2029-05 (CF-...)."`).
-A missing opening balance makes `total_cash_available`, `expected_sisa_saldo`
-and the percentage `null`; a missing closing balance makes
-`actual_closing_balance` and `selisih_unrecorded` `null`.
+default. A `0` (or raw `null` in pure unit inputs) is treated as *missing*, not
+as a real Rp 0 anchor, for both the first-month opening and a Closed last-month
+closing. Such a period is provisional and surfaces a clear reason in
+`period.provisional_reasons`, `period.banner_reason`, and the mirror fields on
+`reconciliation` (for example `"Opening bank & cash balance is missing for
+period 2029-04 (CF-...)."` or `"Closing bank & cash balance is missing for
+Closed period 2029-05 (CF-...)."`). A missing opening on an existing first-month
+entry makes `total_cash_available`, `expected_sisa_saldo`, and the percentage
+`null`; a missing closing makes `actual_closing_balance` `null` and therefore
+`selisih_unrecorded` `null` as well.
 
 ### `accrued_references`
 
@@ -236,9 +275,17 @@ Each channel row contains the decomposition fields from `inflows` plus
 `voucher_non_cash`, `other_non_cash`, `non_cash_credits`, `refunds`,
 `front_desk_cash_collected`, `open_folio_unpaid`, `revenue_minus_cash`,
 `cash_by_mode`, `non_cash_by_mode`, `channel`.
-`totals` sums the channel rows over the fields in
-`api.cashflow_dashboard.CHANNEL_TOTAL_FIELDS`; the `city_ledger_unpaid` variant
-additionally adds `city_ledger_and_unpaid = city_ledger_billed + open_folio_unpaid`.
+
+* `gross_revenue` returns every channel row from
+  `get_unpaid_and_city_ledger_by_channel` (no row filter); `totals` sums all
+  returned rows over `api.cashflow_dashboard.CHANNEL_TOTAL_FIELDS`.
+* `city_ledger_unpaid` filters rows to those where
+  `abs(city_ledger_billed) > 0.005 OR abs(open_folio_unpaid) > 0.005` (i.e.
+  non-zero City Ledger billed or open folio unpaid, with a Rp 0.005 epsilon).
+  Channels with both fields zero/absent are excluded. `totals` sums only the
+  filtered rows over `CHANNEL_TOTAL_FIELDS` and additionally includes
+  `city_ledger_and_unpaid = totals.city_ledger_billed +
+  totals.open_folio_unpaid`.
 
 ## Company scoping
 
@@ -247,8 +294,10 @@ documents (`Inn Folio` / `Inn Folio Transaction`) have no `company` column in
 this app, so folio queries scope rows by the owning company of `debit_account`
 / `credit_account` when present; legacy rows with neither account set cannot be
 attributed from the schema and remain visible. `Inn Folio Transaction` has a
-migration-added composite index on `(is_void, audit_date)` for the cashflow and
-daily-revenue queries.
+composite index on `(is_void, audit_date)` for the cashflow and daily-revenue
+queries, created on fresh installs from its `on_doctype_update` hook and on
+existing sites by the `inn.patches.v1_2.add_folio_transaction_audit_date_index`
+upgrade patch.
 
 ## Provisional / variance display guidance (Phase 3)
 
@@ -258,7 +307,9 @@ daily-revenue queries.
   closing balances on Closed periods, not just Draft or absent months.
 * Show the reconciliation badge from `reconciliation.reconciliation_status`:
   green `reconciled`, red `variance` (show `selisih_unrecorded` and tolerance),
-  amber `provisional` (show "—" for null balances / `selisih`).
+  amber `provisional` (show "—" only for null balances / `selisih`; a
+  provisional period can still have a non-null `selisih_unrecorded` when both
+  anchors are known, e.g. a Draft/missing middle month).
 * Render `null` monetary values as "—", never as "Rp 0".
 * Use `period.preset` to label the range (Closed YTD / Current YTD provisional /
   Custom) and `currency` for all money formatting.
