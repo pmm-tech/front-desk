@@ -1,0 +1,135 @@
+{
+ "actions": [],
+ "creation": "2026-12-25 10:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "display_section",
+  "hotel_title",
+  "hotel_subtitle",
+  "cb_display",
+  "default_company",
+  "reconciliation_tolerance",
+  "inflow_section",
+  "non_cash_modes",
+  "reference_accounts_section",
+  "pb1_reference_account",
+  "cb_ref",
+  "service_charge_reference_account"
+ ],
+ "fields": [
+  {
+   "fieldname": "display_section",
+   "fieldtype": "Section Break",
+   "label": "Dashboard Display"
+  },
+  {
+   "description": "Headline title shown on the Executive Cashflow dashboard and PDF export (e.g. Daily Inn Hotel Jakarta).",
+   "fieldname": "hotel_title",
+   "fieldtype": "Data",
+   "label": "Hotel Display Title"
+  },
+  {
+   "description": "Subtitle shown beneath the headline title.",
+   "fieldname": "hotel_subtitle",
+   "fieldtype": "Data",
+   "label": "Hotel Subtitle"
+  },
+  {
+   "fieldname": "cb_display",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "default_company",
+   "fieldtype": "Link",
+   "label": "Default Company",
+   "options": "Company"
+  },
+  {
+   "default": "100000",
+   "description": "Absolute Selisih / Unrecorded at or below this threshold is considered Reconciled.",
+   "fieldname": "reconciliation_tolerance",
+   "fieldtype": "Currency",
+   "label": "Reconciliation Tolerance"
+  },
+  {
+   "fieldname": "inflow_section",
+   "fieldtype": "Section Break",
+   "label": "Inflow & Non-Cash Modes"
+  },
+  {
+   "description": "Modes of Payment excluded from Front-Desk Cash Collected (e.g. City Ledger, Voucher).",
+   "fieldname": "non_cash_modes",
+   "fieldtype": "Table",
+   "label": "Non-Cash / Receivable Modes",
+   "options": "Inn Cashflow Non Cash Mode"
+  },
+  {
+   "fieldname": "reference_accounts_section",
+   "fieldtype": "Section Break",
+   "label": "Accrued Tax & Service Charge Reference Accounts"
+  },
+  {
+   "description": "Liability account (e.g. 2141.000) used to display read-only accrued PB1 reference on monthly Period Entries.",
+   "fieldname": "pb1_reference_account",
+   "fieldtype": "Link",
+   "label": "PB1 Reference Account",
+   "options": "Account"
+  },
+  {
+   "fieldname": "cb_ref",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Liability account (e.g. 2110.004) used to display read-only accrued Service Charge reference on monthly Period Entries.",
+   "fieldname": "service_charge_reference_account",
+   "fieldtype": "Link",
+   "label": "Service Charge Reference Account",
+   "options": "Account"
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-25 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Inn Hotels",
+ "name": "Inn Cashflow Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "Hotel Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

@@ -1,0 +1,200 @@
+{
+ "actions": [],
+ "creation": "2026-12-25 10:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "company",
+  "fiscal_year",
+  "month",
+  "cb_period",
+  "status",
+  "period_start",
+  "period_end",
+  "bank_anchor_section",
+  "opening_bank_cash",
+  "cb_bank",
+  "actual_closing_bank_cash",
+  "reference_section",
+  "accrued_pb1_reference",
+  "cb_ref",
+  "accrued_service_charge_reference",
+  "manual_lines_section",
+  "manual_lines",
+  "notes_section",
+  "notes"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Company",
+   "reqd": 1
+  },
+  {
+   "fieldname": "fiscal_year",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Fiscal Year",
+   "options": "Fiscal Year",
+   "reqd": 1
+  },
+  {
+   "description": "Calendar month number (1 = January, 12 = December).",
+   "fieldname": "month",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Month",
+   "reqd": 1
+  },
+  {
+   "fieldname": "cb_period",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Draft",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Draft\nClosed",
+   "reqd": 1
+  },
+  {
+   "fieldname": "period_start",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "label": "Period Start",
+   "read_only": 1
+  },
+  {
+   "fieldname": "period_end",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "label": "Period End",
+   "read_only": 1
+  },
+  {
+   "fieldname": "bank_anchor_section",
+   "fieldtype": "Section Break",
+   "label": "Bank & Petty Cash Anchor"
+  },
+  {
+   "description": "Saldo Awal (Bank + Petty Cash). Automatically prefilled from the immediately preceding Closed period's Actual Closing Balance.",
+   "fieldname": "opening_bank_cash",
+   "fieldtype": "Currency",
+   "label": "Opening Bank & Cash"
+  },
+  {
+   "fieldname": "cb_bank",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Actual closing Bank statement + Petty Cash balance at period end.",
+   "fieldname": "actual_closing_bank_cash",
+   "fieldtype": "Currency",
+   "label": "Actual Closing Bank & Cash"
+  },
+  {
+   "fieldname": "reference_section",
+   "fieldtype": "Section Break",
+   "label": "ERPNext Accrued Tax & Service Charge Reference"
+  },
+  {
+   "description": "Read-only net accrued PB1 from ERPNext GL Entry for this period (credit - debit on configured PB1 Reference Account).",
+   "fieldname": "accrued_pb1_reference",
+   "fieldtype": "Currency",
+   "label": "Accrued PB1 Reference",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cb_ref",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Read-only net accrued Service Charge from ERPNext GL Entry for this period (credit - debit on configured Service Charge Reference Account).",
+   "fieldname": "accrued_service_charge_reference",
+   "fieldtype": "Currency",
+   "label": "Accrued Service Charge Reference",
+   "read_only": 1
+  },
+  {
+   "fieldname": "manual_lines_section",
+   "fieldtype": "Section Break",
+   "label": "Manual Inflow & Outflow Lines"
+  },
+  {
+   "description": "Off-system cash lines such as Cicilan / Loan, PB1 & Service Charge Remittance, Late OTA Bank Settlements, and ad-hoc adjustments.",
+   "fieldname": "manual_lines",
+   "fieldtype": "Table",
+   "label": "Manual Lines",
+   "options": "Inn Cashflow Manual Line"
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "notes_section",
+   "fieldtype": "Section Break",
+   "label": "Notes"
+  },
+  {
+   "fieldname": "notes",
+   "fieldtype": "Small Text",
+   "label": "Notes"
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-25 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Inn Hotels",
+ "name": "Inn Cashflow Period Entry",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Hotel Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "period_start",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}
