@@ -19,7 +19,9 @@ web_include_css = "inn.bundle.css"
 # web_include_js = "/assets/inn/js/inn.js"
 
 # include js in page
-# page_js = {"point-of-sale" : "public/js/inn-pos.bundle.js"}
+page_js = {
+	"executive-cashflow": "public/js/cashflow/executive_cashflow_charts.js"
+}
 
 # include js in doctype views
 doctype_js = {
