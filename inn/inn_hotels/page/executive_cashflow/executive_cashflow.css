@@ -140,6 +140,27 @@
 	transform: translateY(1px);
 }
 
+.ecf-btn:disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+	transform: none;
+}
+
+.ecf-btn.is-loading {
+	cursor: wait;
+	opacity: 0.72;
+}
+
+.ecf-btn.is-loading svg {
+	animation: ecf-export-spin 1.1s linear infinite;
+}
+
+@keyframes ecf-export-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
 .ecf-btn-primary {
 	background: var(--ecf-navy-900);
 	border-color: var(--ecf-navy-900);

@@ -2,11 +2,13 @@
 # For license information, please see license.txt
 """Tests for the role-gated Executive Cashflow JSON API (Task 5)."""
 
+from io import BytesIO
 import unittest
 
 import frappe
+from pypdf import PdfReader
 
-from inn.api.cashflow_dashboard import get_drilldown, get_summary
+from inn.api.cashflow_dashboard import export_pdf, get_drilldown, get_summary
 from inn.inn_hotels.cashflow.test_engine import (
 	_add_folio_transaction,
 	_cleanup_stale_test_data,
@@ -17,6 +19,7 @@ from inn.inn_hotels.cashflow.test_engine import (
 	_make_folio,
 	_period_entry,
 )
+from inn.inn_hotels.cashflow.svg_renderer import build_donut_model, build_export_view
 from inn.inn_hotels.doctype.inn_cashflow_bucket.test_inn_cashflow_bucket import (
 	_ensure_company,
 	_ensure_test_user,
@@ -226,6 +229,16 @@ class TestCashflowDashboardApi(unittest.TestCase):
 		frappe.set_user("Administrator")
 		_restore_settings(self._settings_snapshot)
 		frappe.db.commit()
+
+	def _run_export_pdf(self, **kwargs):
+		saved_response = getattr(frappe.local, "response", None)
+		frappe.local.response = frappe._dict()
+		try:
+			export_pdf(**kwargs)
+			response = frappe.local.response
+			return response.type, response.filename, response.filecontent
+		finally:
+			frappe.local.response = saved_response
 
 	def test_default_closed_ytd_summary_arithmetic_and_schema(self):
 		payload = get_summary()
@@ -458,6 +471,137 @@ class TestCashflowDashboardApi(unittest.TestCase):
 		self.assertEqual(totals["gross_revenue"], 1_250_000)
 		self.assertEqual(totals["front_desk_cash_collected"], 250_000)
 
+	def test_export_pdf_returns_single_page_pdf_and_self_contained_template(self):
+		response_type, filename, pdf_bytes = self._run_export_pdf(
+			from_date="2029-01-01", to_date="2029-03-31", company=self.company
+		)
+		self.assertEqual(response_type, "pdf")
+		self.assertTrue(filename.endswith(".pdf"))
+		self.assertNotIn(" ", filename)
+		self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+		self.assertGreater(len(pdf_bytes), 1500)
+
+		reader = PdfReader(BytesIO(pdf_bytes))
+		self.assertEqual(len(reader.pages), 1)
+		mediabox = reader.pages[0].mediabox
+		self.assertAlmostEqual(float(mediabox.width), 595.28, delta=2.0)
+		self.assertAlmostEqual(float(mediabox.height), 841.89, delta=2.0)
+		text = reader.pages[0].extract_text() or ""
+		self.assertIn("SISA SALDO", text)
+		self.assertIn("Ringkasan", text)
+
+		payload = get_summary(
+			from_date="2029-01-01", to_date="2029-03-31", company=self.company
+		)
+		html = frappe.render_template(
+			"templates/cashflow/executive_cashflow_pdf.html",
+			build_export_view(payload),
+		)
+		self.assertIn("<svg", html)
+		self.assertIn("Alur Dana", html)
+		self.assertNotIn("<script", html)
+		self.assertNotIn("<link", html)
+		self.assertNotIn("http", html.replace("http://www.w3.org/2000/svg", ""))
+		self.assertNotIn("url(", html)
+
+	def test_export_template_escapes_hostile_labels(self):
+		payload = get_summary(
+			from_date="2029-01-01", to_date="2029-03-31", company=self.company
+		)
+		hostile_img = "<img src=x onerror=alert(1)>"
+		hostile_subtitle = "<b>Subtitle</b>"
+		hostile_company = "<script>alert(company)</script>"
+		hostile_currency = "<i>IDR</i>"
+		hostile_detail = "<u>Provisional</u>"
+		hostile_account = "<i>Evil</i>"
+		hostile_bucket = "<svg onload=alert(2)>"
+
+		payload["hotel_title"] = hostile_img
+		payload["hotel_subtitle"] = hostile_subtitle
+		payload["company"] = hostile_company
+		payload["currency"] = hostile_currency
+		payload["period"]["is_provisional"] = True
+		payload["period"]["banner_reason"] = hostile_detail
+		payload["outflows"]["unmapped_gl_expenses"] = [
+			{"account": "6999", "account_name": hostile_account, "amount": 123456}
+		]
+		payload["outflows"]["unmapped_gl_total"] = 123456
+		payload["outflows"]["buckets"] = [
+			{
+				"bucket_name": hostile_bucket,
+				"color_hex": "#4F46E5",
+				"total_amount": 1000000,
+				"pct_of_available": 10,
+			}
+		]
+		payload["outflows"]["total_outflows"] = 1000000
+
+		view = build_export_view(payload)
+		html = frappe.render_template(
+			"templates/cashflow/executive_cashflow_pdf.html", view
+		)
+		for hostile in (
+			hostile_img,
+			hostile_subtitle,
+			hostile_company,
+			hostile_currency,
+			hostile_detail,
+			hostile_account,
+			hostile_bucket,
+		):
+			self.assertNotIn(hostile, html)
+		self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html)
+		self.assertIn("&lt;b&gt;Subtitle&lt;/b&gt;", html)
+		self.assertIn("&lt;script&gt;alert(company)&lt;/script&gt;", html)
+		self.assertIn("&lt;i&gt;IDR&lt;/i&gt;", html)
+		self.assertIn("&lt;u&gt;Provisional&lt;/u&gt;", html)
+		self.assertIn("&lt;i&gt;Evil&lt;/i&gt;", html)
+		self.assertIn("&lt;svg onload=alert(2)&gt;", html)
+
+	def test_export_pdf_role_guard_and_argument_validation(self):
+		frappe.set_user(self.res_user)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				export_pdf(
+					from_date="2029-01-01", to_date="2029-01-31", company=self.company
+				)
+		finally:
+			frappe.set_user("Administrator")
+
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(company=123)
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(
+				from_date="2029-01-01", to_date="2029-01-31", company="_No Such Cashflow Company"
+			)
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(from_date="2029-01-01", to_date=None, company=self.company)
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(
+				from_date="2029-01-15", to_date="2029-01-20", company=self.company
+			)
+
+		frappe.set_user(self.am_user)
+		try:
+			response_type, filename, pdf_bytes = self._run_export_pdf(
+				from_date="2029-01-01", to_date="2029-01-31", company=self.company
+			)
+			self.assertEqual(response_type, "pdf")
+			self.assertTrue(filename.endswith(".pdf"))
+			self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+		finally:
+			frappe.set_user("Administrator")
+
+		frappe.set_user(self.hm_user)
+		try:
+			response_type, _, pdf_bytes = self._run_export_pdf(
+				from_date="2029-02-01", to_date="2029-02-28", company=self.company
+			)
+			self.assertEqual(response_type, "pdf")
+			self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+		finally:
+			frappe.set_user("Administrator")
+
 	def test_role_guard_allows_managers_and_blocks_reservation_users(self):
 		frappe.set_user(self.am_user)
 		summary = get_summary(
@@ -552,6 +696,44 @@ class TestCashflowDashboardApi(unittest.TestCase):
 					ignore_permissions=True,
 				)
 
+	def test_donut_model_missing_opening_uses_outflow_breakdown(self):
+		payload = {
+			"reconciliation": {
+				"has_opening_anchor": False,
+				"opening_balance": None,
+				"total_cash_available": None,
+				"expected_sisa_saldo": None,
+			},
+			"outflows": {
+				"buckets": [
+					{
+						"bucket_name": "Salary & Payroll",
+						"total_amount": 400,
+						"color_hex": "#4F46E5",
+					},
+					{
+						"bucket_name": "Utilities & Building",
+						"total_amount": 600,
+						"color_hex": "#0EA5E9",
+					},
+				]
+			},
+		}
+		model = build_donut_model(payload)
+		self.assertTrue(model["missing_opening"])
+		self.assertFalse(model["is_deficit"])
+		self.assertEqual(model["title"], "Pembagian Total Pengeluaran")
+		self.assertEqual(model["chip_text"], "—")
+		self.assertEqual(model["label"], "TOTAL PENGELUARAN")
+		self.assertEqual(model["total"], 1000)
+		self.assertEqual(len(model["slices"]), 2)
+		self.assertEqual([item["label"] for item in model["legend"]], [
+			"Salary & Payroll",
+			"Utilities & Building",
+		])
+		self.assertAlmostEqual(model["slices"][0]["pct"], 40.0)
+		self.assertAlmostEqual(model["legend"][1]["pct"], 60.0)
+
 	def test_missing_opening_balance_is_provisional_and_not_zero(self):
 		jun = _period_entry(
 			self.company,
@@ -581,6 +763,20 @@ class TestCashflowDashboardApi(unittest.TestCase):
 				"Opening bank & cash balance is missing",
 				payload["period"]["banner_reason"],
 			)
+			view = build_export_view(payload)
+			self.assertEqual(view["donut_title"], "Pembagian Total Pengeluaran")
+			self.assertEqual(view["donut_chip_text"], "—")
+			self.assertIn('aria-label="Pembagian Total Pengeluaran"', view["donut_svg"])
+			self.assertIn("TOTAL PENGELUARAN", view["donut_svg"])
+			self.assertNotIn("TOTAL DANA", view["donut_svg"])
+			self.assertTrue(
+				all(item["label"] != "Sisa Saldo" for item in view["donut_legend"])
+			)
+			html = frappe.render_template(
+				"templates/cashflow/executive_cashflow_pdf.html", view
+			)
+			self.assertIn("Pembagian Total Pengeluaran", html)
+			self.assertIn("—", html)
 		finally:
 			if frappe.db.exists("Inn Cashflow Period Entry", jun.name):
 				frappe.delete_doc(

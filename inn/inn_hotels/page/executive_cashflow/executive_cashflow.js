@@ -1,8 +1,8 @@
 /* Copyright (c) 2026, PMM and contributors.
- * Daily Inn Executive Cashflow one-pager (Phase 3, Tasks 6-8).
+ * Daily Inn Executive Cashflow one-pager (Phases 3-4, Tasks 6-10).
  *
  * Data contract: docs/cashflow_dashboard_api.md
- * API: inn.api.cashflow_dashboard.get_summary / get_drilldown
+ * API: inn.api.cashflow_dashboard.get_summary / get_drilldown / export_pdf
  */
 (function () {
 	"use strict";
@@ -233,6 +233,146 @@
 		});
 	}
 
+
+	function sanitizeFilenamePart(value) {
+		return (
+			String(value || "")
+				.replace(/[^A-Za-z0-9._-]+/g, "-")
+				.replace(/^-+|-+$/g, "") || ""
+		);
+	}
+
+	function downloadFilename(kind, period, payload) {
+		const company = sanitizeFilenamePart((payload && payload.company) || "") || "Daily-Inn";
+		const fromDate = sanitizeFilenamePart((period && period.from_date) || "") || "period";
+		const toDate = sanitizeFilenamePart((period && period.to_date) || "") || "period";
+		return `${company}_Executive-Cashflow_${fromDate}_${toDate}.${kind}`;
+	}
+
+	function filenameFromDisposition(headerValue) {
+		if (!headerValue) return "";
+		const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(headerValue);
+		const plainMatch = /filename="?([^";]+)"?/i.exec(headerValue);
+		let raw = utf8Match ? utf8Match[1] : plainMatch ? plainMatch[1] : "";
+		if (!raw) return "";
+		try {
+			raw = decodeURIComponent(raw);
+		} catch (e) {
+			// keep raw value
+		}
+		const safe = String(raw).replace(/[\r\n"\\/]+/g, "-").trim();
+		return safe || "";
+	}
+
+	function triggerBlobDownload(blob, filename) {
+		const url = URL.createObjectURL(blob);
+		const anchor = document.createElement("a");
+		anchor.href = url;
+		anchor.download = filename;
+		anchor.style.display = "none";
+		document.body.appendChild(anchor);
+		anchor.click();
+		anchor.remove();
+		setTimeout(() => URL.revokeObjectURL(url), 1500);
+	}
+
+	function xmlEscapeText(value) {
+		return String(value || "")
+			.replace(/&/g, "&amp;")
+			.replace(/</g, "&lt;");
+	}
+
+	function collectExportCss() {
+		const pieces = [];
+		const seen = new Set();
+		const pushRule = (text) => {
+			if (!text || seen.has(text)) return;
+			if (!text.includes(".ecf")) return;
+			seen.add(text);
+			pieces.push(text);
+		};
+		for (const sheet of Array.from(document.styleSheets || [])) {
+			let rules;
+			try {
+				rules = sheet.cssRules;
+			} catch (e) {
+				continue;
+			}
+			if (!rules) continue;
+			for (const rule of Array.from(rules)) {
+				// Base desktop rules only: the export snapshot is fixed at 1280px
+				// and must not inherit the current viewport's media-query layout.
+				if (rule.type === 4 || (rule.cssText && rule.cssText.startsWith("@media"))) {
+					continue;
+				}
+				pushRule(rule.cssText);
+			}
+		}
+		return pieces.join("\n");
+	}
+
+	function buildExportSnapshotHtml(rootHtml, cssText) {
+		const resetCss = `
+html, body { margin: 0; padding: 0; background: #f3f1ec; }
+.ecf-root { min-height: 0 !important; overflow: visible !important; width: 1280px !important; }
+.ecf-root .ecf-shell { max-width: none !important; width: 1280px !important; padding: 28px 32px 34px !important; }
+`;
+		return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${resetCss}\n${cssText}</style></head><body>${rootHtml}</body></html>`;
+	}
+
+	function loadHiddenIframe(html, width) {
+		return new Promise((resolve, reject) => {
+			const iframe = document.createElement("iframe");
+			iframe.setAttribute("aria-hidden", "true");
+			iframe.setAttribute("tabindex", "-1");
+			iframe.style.cssText = `position:fixed;left:-200000px;top:0;border:0;width:${width}px;height:1600px;visibility:hidden;pointer-events:none;`;
+			let settled = false;
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				iframe.remove();
+				reject(new Error(__("Snapshot render timed out.")));
+			}, 15000);
+			iframe.addEventListener("load", () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve(iframe);
+			});
+			iframe.addEventListener("error", () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				iframe.remove();
+				reject(new Error(__("Snapshot render failed.")));
+			});
+			iframe.srcdoc = html;
+			document.body.appendChild(iframe);
+		});
+	}
+
+	function loadImageFromSvg(svgMarkup) {
+		return new Promise((resolve, reject) => {
+			// A data: URL keeps the SVG origin-clean so canvas.toBlob() works;
+			// blob: URLs with <foreignObject> taint the canvas in Chromium.
+			const image = new Image();
+			image.onload = () => resolve(image);
+			image.onerror = () =>
+				reject(new Error(__("PNG snapshot could not be rasterized.")));
+			image.src =
+				"data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgMarkup);
+		});
+	}
+
+	function canvasToBlob(canvas) {
+		return new Promise((resolve, reject) => {
+			canvas.toBlob((blob) => {
+				if (blob) resolve(blob);
+				else reject(new Error(__("PNG snapshot could not be encoded.")));
+			}, "image/png");
+		});
+	}
+
 	class ExecutiveCashflowPage {
 		constructor(page) {
 			this.page = page;
@@ -251,6 +391,8 @@
 				customTo: "",
 				customError: null,
 				requestSeq: 0,
+				exportingPdf: false,
+				exportingPng: false,
 			};
 			this.$main = this.page.main;
 			this.$main.empty();
@@ -278,6 +420,18 @@
 				if (refreshEl && rootEl.contains(refreshEl)) {
 					event.preventDefault();
 					this.refresh();
+					return;
+				}
+				const exportPdfEl = target.closest(".ecf-export-pdf-btn");
+				if (exportPdfEl && rootEl.contains(exportPdfEl)) {
+					event.preventDefault();
+					this.exportPdf();
+					return;
+				}
+				const exportPngEl = target.closest(".ecf-export-png-btn");
+				if (exportPngEl && rootEl.contains(exportPngEl)) {
+					event.preventDefault();
+					this.exportPng();
 					return;
 				}
 				const retryEl = target.closest(".ecf-retry-btn");
@@ -643,6 +797,205 @@
 			if (donutHost) charts().renderDonutChart(donutHost, payload);
 		}
 
+		notifyExport(message, indicator) {
+			if (window.frappe && typeof frappe.show_alert === "function") {
+				frappe.show_alert({ message: esc(message), indicator: indicator || "blue" });
+			} else if (window.frappe && typeof frappe.msgprint === "function") {
+				frappe.msgprint(esc(message));
+			}
+		}
+
+		syncExportButtons() {
+			if (!this.$root) return;
+			const busy = this.state.exportingPdf || this.state.exportingPng;
+			const canExport =
+				Boolean(this.state.payload) &&
+				!this.state.loading &&
+				!this.state.error &&
+				!busy;
+			const pdfBtn = this.$root.find(".ecf-export-pdf-btn")[0];
+			const pngBtn = this.$root.find(".ecf-export-png-btn")[0];
+			const refreshBtn = this.$root.find(".ecf-refresh-btn")[0];
+			if (pdfBtn) {
+				pdfBtn.disabled = !canExport;
+				pdfBtn.classList.toggle("is-loading", this.state.exportingPdf);
+				const label = pdfBtn.querySelector(".ecf-export-label");
+				if (label) {
+					label.textContent = this.state.exportingPdf
+						? __("Menyiapkan PDF…")
+						: __("Export PDF");
+				}
+			}
+			if (pngBtn) {
+				pngBtn.disabled = !canExport;
+				pngBtn.classList.toggle("is-loading", this.state.exportingPng);
+				const label = pngBtn.querySelector(".ecf-export-label");
+				if (label) {
+					label.textContent = this.state.exportingPng
+						? __("Menyiapkan PNG…")
+						: __("Download PNG");
+				}
+			}
+			if (refreshBtn) refreshBtn.disabled = busy;
+		}
+
+		async exportPdf() {
+			if (this.state.exportingPdf || this.state.exportingPng) return;
+			const payload = this.state.payload;
+			if (!payload || this.state.loading || this.state.error) return;
+			const period = payload.period || {};
+			if (!period.from_date || !period.to_date) {
+				this.notifyExport(__("Periode cashflow belum tersedia."), "red");
+				return;
+			}
+			this.state.exportingPdf = true;
+			this.syncExportButtons();
+			try {
+				const params = new URLSearchParams({
+					from_date: period.from_date,
+					to_date: period.to_date,
+				});
+				if (payload.company) params.set("company", payload.company);
+				const response = await fetch(
+					"/api/method/inn.api.cashflow_dashboard.export_pdf",
+					{
+						method: "POST",
+						credentials: "same-origin",
+						headers: {
+							"X-Frappe-CSRF-Token": (window.frappe && frappe.csrf_token) || "",
+							Accept: "application/pdf",
+							"Content-Type":
+								"application/x-www-form-urlencoded; charset=UTF-8",
+						},
+						body: params.toString(),
+					}
+				);
+				if (!response.ok) {
+					let errorPayload = null;
+					try {
+						errorPayload = await response.json();
+					} catch (e) {
+						errorPayload = null;
+					}
+					const fallback = errorPayload
+						? errorPayload
+						: { message: `HTTP ${response.status}` };
+					throw new Error(extractErrorMessage(fallback));
+				}
+				const blob = await response.blob();
+				if (!blob || !blob.size) {
+					throw new Error(__("PDF kosong dari server."));
+				}
+				const filename =
+					filenameFromDisposition(
+						response.headers.get("Content-Disposition")
+					) || downloadFilename("pdf", period, payload);
+				triggerBlobDownload(blob, filename.endsWith(".pdf") ? filename : `${filename}.pdf`);
+				this.notifyExport(__("PDF berhasil diunduh."), "green");
+			} catch (error) {
+				this.notifyExport(extractErrorMessage(error), "red");
+			} finally {
+				this.state.exportingPdf = false;
+				this.syncExportButtons();
+			}
+		}
+
+		async capturePngBlob() {
+			const rootEl = this.$root && this.$root[0];
+			if (!rootEl) {
+				throw new Error(__("Dashboard belum siap untuk diekspor."));
+			}
+			const width = 1280;
+			const clone = rootEl.cloneNode(true);
+			clone
+				.querySelectorAll(".ecf-hero-actions, .ecf-controls, .ecf-setup-menu")
+				.forEach((el) => el.remove());
+			clone.classList.add("ecf-export-snapshot");
+			const cssText = collectExportCss();
+			const snapshotHtml = buildExportSnapshotHtml(clone.outerHTML, cssText);
+			const iframe = await loadHiddenIframe(snapshotHtml, width);
+			try {
+				const doc = iframe.contentDocument;
+				const win = iframe.contentWindow;
+				if (!doc || !win) {
+					throw new Error(__("Snapshot tidak dapat dirender."));
+				}
+				if (doc.fonts && doc.fonts.ready) {
+					try {
+						await doc.fonts.ready;
+					} catch (e) {
+						// continue with available system fonts
+					}
+				}
+				await new Promise((resolve) =>
+					win.requestAnimationFrame(() =>
+						win.requestAnimationFrame(resolve)
+					)
+				);
+				const root = doc.querySelector(".ecf-root");
+				if (!root) {
+					throw new Error(__("Snapshot tidak memuat konten dashboard."));
+				}
+				const height = Math.max(
+					1,
+					Math.ceil(root.getBoundingClientRect().height || root.scrollHeight || 0)
+				);
+				if (height < 80) {
+					throw new Error(__("Snapshot dashboard kosong."));
+				}
+				iframe.style.height = `${height}px`;
+				const serializedRoot = new win.XMLSerializer().serializeToString(root);
+				const styleEl = doc.querySelector("style");
+				const styleText = xmlEscapeText(styleEl ? styleEl.textContent : cssText);
+				const svgMarkup =
+					`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+					`<foreignObject x="0" y="0" width="${width}" height="${height}">` +
+					`<div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;overflow:hidden;background:#f3f1ec;">` +
+					`<style>${styleText}</style>${serializedRoot}</div>` +
+					`</foreignObject></svg>`;
+				const image = await loadImageFromSvg(svgMarkup);
+				const scale = 2;
+				const canvas = document.createElement("canvas");
+				canvas.width = width * scale;
+				canvas.height = height * scale;
+				const ctx = canvas.getContext("2d");
+				if (!ctx) {
+					throw new Error(__("Canvas tidak tersedia untuk ekspor PNG."));
+				}
+				ctx.fillStyle = "#f3f1ec";
+				ctx.fillRect(0, 0, canvas.width, canvas.height);
+				ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+				const blob = await canvasToBlob(canvas);
+				return { blob, width: canvas.width, height: canvas.height };
+			} finally {
+				iframe.remove();
+			}
+		}
+
+		async exportPng() {
+			if (this.state.exportingPdf || this.state.exportingPng) return;
+			const payload = this.state.payload;
+			if (!payload || this.state.loading || this.state.error) return;
+			const period = payload.period || {};
+			if (!period.from_date || !period.to_date) {
+				this.notifyExport(__("Periode cashflow belum tersedia."), "red");
+				return;
+			}
+			this.state.exportingPng = true;
+			this.syncExportButtons();
+			try {
+				const result = await this.capturePngBlob();
+				const filename = downloadFilename("png", period, payload);
+				triggerBlobDownload(result.blob, filename);
+				this.notifyExport(__("PNG 2× berhasil diunduh."), "green");
+			} catch (error) {
+				this.notifyExport(extractErrorMessage(error), "red");
+			} finally {
+				this.state.exportingPng = false;
+				this.syncExportButtons();
+			}
+		}
+
 		renderHero(payload) {
 			const title = (payload && payload.hotel_title) || "Daily Inn";
 			const subtitle =
@@ -676,6 +1029,14 @@
 						)}<small>${esc(link.desc)}</small></a>`
 				)
 				.join("");
+			const exportDisabled =
+				!payload ||
+				this.state.loading ||
+				Boolean(this.state.error) ||
+				this.state.exportingPdf ||
+				this.state.exportingPng;
+			const exportBusy = this.state.exportingPdf || this.state.exportingPng;
+			const disabledAttr = exportDisabled ? "disabled" : "";
 
 			return `
 			<header class="ecf-hero">
@@ -698,7 +1059,25 @@
 						</summary>
 						<div class="ecf-setup-panel">${setupPanel}</div>
 					</details>
-					<button type="button" class="ecf-btn ecf-btn-primary ecf-refresh-btn" aria-label="Refresh cashflow">
+					<button type="button" class="ecf-btn ecf-export-pdf-btn ${
+						this.state.exportingPdf ? "is-loading" : ""
+					}" aria-label="Export PDF" ${disabledAttr}>
+						<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 2.5h5l3 3V13a.5.5 0 0 1-.5.5h-7A.5.5 0 0 1 4 13V3a.5.5 0 0 1 .5-.5ZM9 2.5V6h3M6 9h4M6 11h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+						<span class="ecf-export-label">${
+							this.state.exportingPdf ? __("Menyiapkan PDF…") : __("Export PDF")
+						}</span>
+					</button>
+					<button type="button" class="ecf-btn ecf-export-png-btn ${
+						this.state.exportingPng ? "is-loading" : ""
+					}" aria-label="Download PNG" ${disabledAttr}>
+						<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 3.5h11v9h-11zM2.5 10l3-2.5 2.5 2 2-1.5 3 2.5M10 5.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+						<span class="ecf-export-label">${
+							this.state.exportingPng ? __("Menyiapkan PNG…") : __("Download PNG")
+						}</span>
+					</button>
+					<button type="button" class="ecf-btn ecf-btn-primary ecf-refresh-btn" ${
+						exportBusy ? "disabled" : ""
+					} aria-label="Refresh cashflow">
 						<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.65M13.2 2.8v3.1h-3.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
 						${__("Refresh")}
 					</button>

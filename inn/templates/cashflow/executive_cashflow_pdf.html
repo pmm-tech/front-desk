@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>{{ hotel_title | e }} — Executive Cashflow {{ period_text | e }}</title>
+<style>
+	* { box-sizing: border-box; }
+	html, body {
+		margin: 0;
+		padding: 0;
+		background: #f3f1ec;
+		font-family: Arial, Helvetica, sans-serif;
+		color: #162032;
+		font-size: 9px;
+		line-height: 1.3;
+	}
+	.pdf-page {
+		width: 100%;
+		background: #f3f1ec;
+		padding: 7mm 8mm 6mm;
+	}
+	table { border-collapse: collapse; width: 100%; }
+	td { vertical-align: top; }
+	.pdf-hero { width: 100%; margin-bottom: 6px; }
+	.pdf-eyebrow {
+		font-size: 7.2px;
+		font-weight: 700;
+		letter-spacing: 1.25px;
+		text-transform: uppercase;
+		color: #7a5c12;
+		margin-bottom: 2px;
+	}
+	.pdf-eyebrow span {
+		display: inline-block;
+		width: 14px;
+		height: 1.5px;
+		background: #c9a227;
+		vertical-align: middle;
+		margin-right: 5px;
+	}
+	.pdf-title {
+		font-size: 21px;
+		line-height: 1.1;
+		font-weight: 700;
+		letter-spacing: -0.4px;
+		color: #0b1f33;
+		margin: 0 0 3px;
+	}
+	.pdf-subtitle {
+		font-size: 8.2px;
+		color: #64748b;
+		margin: 0;
+	}
+	.pdf-sep { color: #94a3b8; padding: 0 3px; }
+	.pdf-hero-right { text-align: right; white-space: nowrap; padding-left: 10px; }
+	.pdf-badge {
+		display: inline-block;
+		padding: 3px 8px;
+		border-radius: 10px;
+		font-size: 7px;
+		font-weight: 700;
+		letter-spacing: 0.4px;
+		text-transform: uppercase;
+	}
+	.pdf-badge.is-closed { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+	.pdf-badge.is-provisional { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+	.pdf-badge-sm {
+		display: inline-block;
+		padding: 2px 6px;
+		border-radius: 8px;
+		font-size: 6.5px;
+		font-weight: 700;
+		letter-spacing: 0.3px;
+		text-transform: uppercase;
+	}
+	.ecf-status-reconciled { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+	.ecf-status-variance { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+	.ecf-status-provisional { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+
+	.pdf-banner {
+		border-radius: 7px;
+		padding: 5px 8px;
+		margin-bottom: 5px;
+		font-size: 7.4px;
+		line-height: 1.35;
+	}
+	.pdf-banner-title { font-weight: 700; font-size: 7.8px; margin-bottom: 1px; }
+	.pdf-banner-provisional { background: #fffbeb; border: 1px solid #fcd34d; border-left: 3px solid #d97706; color: #78350f; }
+	.pdf-banner-unmapped { background: #fef2f2; border: 1px solid #fecaca; border-left: 3px solid #dc2626; color: #7f1d1d; }
+	.pdf-banner-empty { background: #f8fafc; border: 1px solid #cbd5e1; color: #475569; }
+
+	.pdf-kpi-table { border-spacing: 6px 0; border-collapse: separate; margin: 0 0 6px; width: 100%; table-layout: fixed; }
+	.pdf-kpi-table > tbody > tr > td { padding: 0; }
+	.pdf-kpi {
+		background: #ffffff;
+		border: 1px solid #e2e2dc;
+		border-radius: 8px;
+		padding: 7px 9px 6px;
+		min-height: 66px;
+	}
+	.pdf-kpi-label {
+		font-size: 6.2px;
+		font-weight: 700;
+		letter-spacing: 0.55px;
+		text-transform: uppercase;
+		color: #64748b;
+		margin-bottom: 3px;
+	}
+	.pdf-kpi-label small { font-weight: 500; letter-spacing: 0; text-transform: none; font-size: 6px; color: #94a3b8; }
+	.pdf-kpi-value { font-size: 13px; font-weight: 700; color: #0b1f33; letter-spacing: -0.2px; line-height: 1.15; }
+	.pdf-kpi-value-sm { font-size: 11px; }
+	.pdf-kpi-caption { font-size: 6.5px; color: #64748b; margin-top: 2px; }
+	.pdf-kpi-gross { background: #f8fafc; border-color: #cbd5e1; }
+	.pdf-kpi-available { background: #0b1f33; border-color: #0b1f33; color: #ffffff; }
+	.pdf-kpi-available .pdf-kpi-label { color: #cbd5e1; }
+	.pdf-kpi-available .pdf-kpi-value { color: #ffffff; }
+	.pdf-kpi-available .pdf-kpi-caption { color: #cbd5e1; }
+	.pdf-bridge-table { border-spacing: 4px 0; border-collapse: separate; margin: 3px 0 0; width: 100%; table-layout: fixed; }
+	.pdf-bridge-cell { background: #ffffff; border: 1px solid #e2e2dc; border-radius: 5px; padding: 3px 4px; }
+	.pdf-bridge-cell.is-static { background: #f1f5f9; }
+	.pdf-bridge-label { font-size: 5.6px; font-weight: 700; letter-spacing: 0.25px; color: #64748b; margin-bottom: 1px; }
+	.pdf-bridge-value { font-size: 7.3px; font-weight: 700; color: #0b1f33; }
+
+	.pdf-card {
+		background: #ffffff;
+		border: 1px solid #e2e2dc;
+		border-radius: 8px;
+		padding: 8px 10px 8px;
+	}
+	.pdf-card-head { margin-bottom: 4px; }
+	.pdf-card-title { font-size: 9.6px; font-weight: 700; color: #0b1f33; margin: 0; }
+	.pdf-card-sub { font-size: 6.6px; color: #64748b; margin: 1px 0 0; }
+	.pdf-chip {
+		display: inline-block;
+		padding: 2px 5px;
+		border-radius: 8px;
+		background: #f1f5f9;
+		border: 1px solid #cbd5e1;
+		font-size: 6.2px;
+		font-weight: 700;
+		color: #475569;
+		white-space: nowrap;
+	}
+	.pdf-flow-card { margin-bottom: 6px; }
+	.pdf-flow-svg svg { display: block; width: 100%; height: 272px; }
+
+	.pdf-grid { border-spacing: 6px 0; border-collapse: separate; margin: 0 0 6px; width: 100%; table-layout: fixed; }
+	.pdf-grid > tbody > tr > td { padding: 0; vertical-align: top; }
+	.pdf-donut-cell { width: 44%; }
+	.pdf-summary-cell { width: 56%; }
+	.pdf-donut-body { width: 100%; }
+	.pdf-donut-art { width: 42%; text-align: center; padding-right: 4px; vertical-align: middle; }
+	.pdf-donut-art svg { display: inline-block; width: 118px; height: 118px; }
+	.pdf-legend-cell { width: 58%; vertical-align: middle; padding-left: 3px; }
+	.pdf-legend-table { table-layout: fixed; width: 100%; }
+	.pdf-legend-table td { padding: 1.6px 0; vertical-align: middle; font-size: 7px; }
+	.pdf-legend-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; }
+	.pdf-legend-dot-cell { width: 9px; }
+	.pdf-legend-label { color: #334155; font-weight: 600; padding-right: 3px; line-height: 1.15; }
+	.pdf-legend-pct { color: #64748b; font-size: 6.5px; text-align: right; padding-left: 3px; padding-right: 4px; white-space: nowrap; width: 31px; }
+	.pdf-legend-amount { color: #0b1f33; font-weight: 700; text-align: right; white-space: nowrap; font-size: 6.9px; padding-left: 2px; width: 82px; }
+	.pdf-legend-amount.is-negative { color: #b91c1c; }
+
+	.pdf-status-cell { text-align: right; white-space: nowrap; }
+	.pdf-section-kicker {
+		font-size: 6px;
+		font-weight: 700;
+		letter-spacing: 0.55px;
+		text-transform: uppercase;
+		color: #64748b;
+		margin: 5px 0 2px;
+	}
+	.pdf-section-kicker:first-child { margin-top: 1px; }
+	.pdf-row-table td { padding: 2.1px 0; border-bottom: 1px solid #f1f5f9; font-size: 7.5px; vertical-align: middle; }
+	.pdf-row-label { color: #334155; font-weight: 600; }
+	.pdf-row-label .arrow { color: #94a3b8; }
+	.pdf-row-value { text-align: right; font-weight: 700; color: #0b1f33; white-space: nowrap; }
+	.pdf-row-table tr.is-primary td { font-weight: 700; color: #0b1f33; }
+	.pdf-row-table tr.is-total td { border-top: 1.5px solid #cbd5e1; border-bottom: 0; padding-top: 3px; font-weight: 700; color: #0b1f33; }
+	.pdf-row-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; margin-right: 4px; }
+	.pdf-recon-grid td { width: 50%; padding: 2px 0; }
+	.pdf-recon-grid td + td { padding-left: 8px; }
+	.pdf-recon-row { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; padding: 3px 6px; }
+	.pdf-recon-label { font-size: 6.2px; color: #64748b; font-weight: 600; }
+	.pdf-recon-value { font-size: 7.8px; font-weight: 700; color: #0b1f33; margin-top: 1px; }
+	.pdf-selisih-table { margin-top: 4px; background: #f8fafc; border-radius: 5px; }
+	.pdf-selisih-table td { padding: 4px 6px; border-bottom: 0; vertical-align: middle; }
+	.pdf-selisih-label { font-size: 7.4px; font-weight: 700; color: #0b1f33; }
+	.pdf-selisih-right { text-align: right; white-space: nowrap; }
+	.pdf-selisih-value { font-size: 9px; font-weight: 700; color: #0b1f33; margin-right: 4px; }
+	.pdf-note { font-size: 6.1px; color: #64748b; margin: 3px 0 0; line-height: 1.3; }
+	.pdf-empty { font-size: 7.4px; color: #64748b; padding: 6px 0; }
+
+	.pdf-footer {
+		width: 100%;
+		background: #0b1f33;
+		color: #ffffff;
+		border-radius: 8px;
+		border-spacing: 0;
+		table-layout: fixed;
+	}
+	.pdf-footer > tbody > tr > td { padding: 8px 12px; vertical-align: middle; }
+	.pdf-footer-left { width: 68%; }
+	.pdf-footer-right { width: 32%; text-align: right; }
+	.pdf-footer-kicker { font-size: 6.2px; font-weight: 700; letter-spacing: 0.7px; text-transform: uppercase; color: #c9a227; }
+	.pdf-footer-title { font-size: 11px; font-weight: 700; letter-spacing: 1.2px; margin: 1px 0; }
+	.pdf-footer-sub { font-size: 6.2px; color: #cbd5e1; }
+	.pdf-footer-value { font-size: 15px; font-weight: 700; letter-spacing: -0.2px; color: #ffffff; line-height: 1.15; }
+	.pdf-footer-status {
+		display: inline-block;
+		margin-top: 2px;
+		padding: 1px 6px;
+		border-radius: 8px;
+		font-size: 6px;
+		font-weight: 700;
+		letter-spacing: 0.35px;
+		text-transform: uppercase;
+		background: #1e3a5f;
+		color: #e2e8f0;
+		border: 1px solid #3b5b80;
+	}
+	.pdf-meta {
+		margin-top: 5px;
+		font-size: 5.8px;
+		color: #94a3b8;
+		text-align: center;
+	}
+</style>
+</head>
+<body>
+<div class="pdf-page">
+	<table class="pdf-hero">
+		<tr>
+			<td>
+				<div class="pdf-eyebrow"><span></span>Daily Inn &middot; Executive Cashflow</div>
+				<h1 class="pdf-title">{{ hotel_title | e }}</h1>
+				<p class="pdf-subtitle">
+					{{ hotel_subtitle | e }}
+					{% if company %}<span class="pdf-sep">&middot;</span>{{ company | e }}{% endif %}
+					{% if currency %}<span class="pdf-sep">&middot;</span>{{ currency | e }}{% endif %}
+					<span class="pdf-sep">&middot;</span>{{ period_text | e }}
+				</p>
+			</td>
+			<td class="pdf-hero-right">
+				<span class="pdf-badge {{ period_badge_class | e }}">{{ period_badge_label | e }}</span>
+			</td>
+		</tr>
+	</table>
+
+	{% if is_provisional %}
+	<div class="pdf-banner pdf-banner-provisional">
+		<div class="pdf-banner-title">Live / Provisional (Revenue live, Outflows partial)</div>
+		{% if provisional_detail %}<div>{{ provisional_detail | e }}</div>{% endif %}
+	</div>
+	{% endif %}
+
+	{% if show_unmapped %}
+	<div class="pdf-banner pdf-banner-unmapped">
+		<div class="pdf-banner-title">Unmapped GL Expenses &mdash; total {{ unmapped_total_text | e }}</div>
+		<div>
+			GL belum dipetakan ke bucket:
+			{% for item in unmapped_preview %}
+				{{ item.account_name | e }} ({{ item.amount_text | e }}){% if not loop.last %}, {% endif %}
+			{% endfor %}
+			{% if unmapped_more_count %}+{{ unmapped_more_count | e }} lainnya{% endif %}
+		</div>
+	</div>
+	{% endif %}
+
+	{% if show_no_data %}
+	<div class="pdf-banner pdf-banner-empty">
+		Belum ada transaksi atau saldo awal pada periode ini.
+	</div>
+	{% endif %}
+
+	<table class="pdf-kpi-table">
+		<tr>
+			<td style="width:25%">
+				<div class="pdf-kpi">
+					<div class="pdf-kpi-label">SALDO AWAL</div>
+					<div class="pdf-kpi-value">{{ opening_text | e }}</div>
+					<div class="pdf-kpi-caption">Opening bank/cash anchor periode</div>
+				</div>
+			</td>
+			<td style="width:48%">
+				<div class="pdf-kpi pdf-kpi-gross">
+					<div class="pdf-kpi-label">GROSS REVENUE</div>
+					<div class="pdf-kpi-value pdf-kpi-value-sm">{{ gross_text | e }}</div>
+					<table class="pdf-bridge-table">
+						<tr>
+							<td class="pdf-bridge-cell">
+								<div class="pdf-bridge-label">CASH COLLECTED</div>
+								<div class="pdf-bridge-value">{{ cash_collected_text | e }}</div>
+							</td>
+							<td class="pdf-bridge-cell">
+								<div class="pdf-bridge-label">CITY LEDGER / UNPAID</div>
+								<div class="pdf-bridge-value">{{ city_ledger_unpaid_text | e }}</div>
+							</td>
+							<td class="pdf-bridge-cell is-static">
+								<div class="pdf-bridge-label">+ LATE OTA SETTLED</div>
+								<div class="pdf-bridge-value">{{ late_ota_text | e }}</div>
+							</td>
+						</tr>
+					</table>
+				</div>
+			</td>
+			<td style="width:27%">
+				<div class="pdf-kpi pdf-kpi-available">
+					<div class="pdf-kpi-label">TOTAL DANA TERSEDIA <small>Cash Basis</small></div>
+					<div class="pdf-kpi-value">{{ available_text | e }}</div>
+					<div class="pdf-kpi-caption">Saldo awal + dana masuk tunai</div>
+				</div>
+			</td>
+		</tr>
+	</table>
+
+	<section class="pdf-card pdf-flow-card">
+		<table class="pdf-card-head">
+			<tr>
+				<td>
+					<h2 class="pdf-card-title">Alur Dana: Masuk &minus; Keluar &minus; Sisa</h2>
+					<p class="pdf-card-sub">Dana masuk, bucket pengeluaran, dan sisa saldo dalam satu pandangan &middot; Garis putus-putus = Total Dana Tersedia</p>
+				</td>
+				<td style="text-align:right;vertical-align:top;width:52px"><span class="pdf-chip">Cash Basis</span></td>
+			</tr>
+		</table>
+		<div class="pdf-flow-svg">{{ flow_svg | safe }}</div>
+	</section>
+
+	<table class="pdf-grid">
+		<tr>
+			<td class="pdf-donut-cell">
+				<section class="pdf-card">
+					<table class="pdf-card-head">
+						<tr>
+							<td>
+								<h2 class="pdf-card-title">{{ donut_title | e }}</h2>
+								<p class="pdf-card-sub">{{ donut_subtitle | e }}</p>
+							</td>
+							<td style="text-align:right;vertical-align:top;width:34px"><span class="pdf-chip">{{ donut_chip_text | e }}</span></td>
+						</tr>
+					</table>
+					<table class="pdf-donut-body">
+						<tr>
+							<td class="pdf-donut-art">{{ donut_svg | safe }}</td>
+							<td class="pdf-legend-cell">
+								<table class="pdf-legend-table">
+									{% for item in donut_legend %}
+									<tr>
+										<td class="pdf-legend-dot-cell"><span class="pdf-legend-dot" style="background:{{ item.color | e }}"></span></td>
+										<td class="pdf-legend-label">{{ item.label | e }}</td>
+										<td class="pdf-legend-pct">{{ item.pct_text | e }}</td>
+										<td class="pdf-legend-amount{% if item.is_deficit %} is-negative{% endif %}">{{ item.amount_text | e }}</td>
+									</tr>
+									{% endfor %}
+								</table>
+							</td>
+						</tr>
+					</table>
+				</section>
+			</td>
+			<td class="pdf-summary-cell">
+				<section class="pdf-card">
+					<table class="pdf-card-head">
+						<tr>
+							<td>
+								<h2 class="pdf-card-title">Ringkasan</h2>
+								<p class="pdf-card-sub">Gross vs Collected dan rekonsiliasi bank anchor.</p>
+							</td>
+							<td class="pdf-status-cell"><span class="pdf-badge-sm {{ status_class | e }}">{{ status_label | e }}</span></td>
+						</tr>
+					</table>
+
+					<div class="pdf-section-kicker">Gross vs Collected</div>
+					<table class="pdf-row-table">
+						<tr class="is-primary">
+							<td class="pdf-row-label">Gross Revenue <span class="arrow">&rarr;</span></td>
+							<td class="pdf-row-value">{{ gross_text | e }}</td>
+						</tr>
+						<tr>
+							<td class="pdf-row-label">Cash Collected</td>
+							<td class="pdf-row-value">{{ cash_collected_text | e }}</td>
+						</tr>
+						<tr>
+							<td class="pdf-row-label">City Ledger / Unpaid</td>
+							<td class="pdf-row-value">{{ city_ledger_unpaid_text | e }}</td>
+						</tr>
+						<tr>
+							<td class="pdf-row-label">+ Late OTA Settled</td>
+							<td class="pdf-row-value">{{ late_ota_text | e }}</td>
+						</tr>
+					</table>
+
+					<div class="pdf-section-kicker">Pengeluaran</div>
+					{% if bucket_rows %}
+					<table class="pdf-row-table">
+						{% for bucket in bucket_rows %}
+						<tr>
+							<td class="pdf-row-label"><span class="pdf-row-dot" style="background:{{ bucket.color | e }}"></span>{{ bucket.name | e }}</td>
+							<td class="pdf-row-value">{{ bucket.amount_text | e }}</td>
+						</tr>
+						{% endfor %}
+						<tr class="is-total">
+							<td class="pdf-row-label">Total Pengeluaran</td>
+							<td class="pdf-row-value">{{ total_outflows_text | e }}</td>
+						</tr>
+					</table>
+					{% else %}
+					<div class="pdf-empty">Belum ada bucket pengeluaran.</div>
+					{% endif %}
+
+					<div class="pdf-section-kicker">Bank Anchor Reconciliation</div>
+					<table class="pdf-recon-grid">
+						<tr>
+							<td>
+								<div class="pdf-recon-row">
+									<div class="pdf-recon-label">Expected Sisa Saldo</div>
+									<div class="pdf-recon-value">{{ expected_sisa_text | e }}</div>
+								</div>
+							</td>
+							<td>
+								<div class="pdf-recon-row">
+									<div class="pdf-recon-label">Actual Bank Closing</div>
+									<div class="pdf-recon-value">{{ actual_closing_text | e }}</div>
+								</div>
+							</td>
+						</tr>
+					</table>
+					<table class="pdf-selisih-table">
+						<tr>
+							<td class="pdf-selisih-label">Selisih / Unrecorded</td>
+							<td class="pdf-selisih-right">
+								<span class="pdf-selisih-value">{{ selisih_text | e }}</span>
+								<span class="pdf-badge-sm {{ status_class | e }}">{{ status_label | e }}</span>
+							</td>
+						</tr>
+					</table>
+					<p class="pdf-note">Toleransi rekonsiliasi: {{ tolerance_text | e }}{% if not has_closing_anchor %} &middot; Closing anchor belum tersedia{% endif %}{% if not has_opening_anchor %} &middot; Opening anchor belum tersedia{% endif %}</p>
+				</section>
+			</td>
+		</tr>
+	</table>
+
+	<table class="pdf-footer">
+		<tr>
+			<td class="pdf-footer-left">
+				<div class="pdf-footer-kicker">Expected Sisa Saldo</div>
+				<div class="pdf-footer-title">SISA SALDO</div>
+				<div class="pdf-footer-sub">{{ footer_sub | e }}</div>
+			</td>
+			<td class="pdf-footer-right">
+				<div class="pdf-footer-value">{{ expected_sisa_text | e }}</div>
+				<span class="pdf-footer-status">{{ status_label | e }}</span>
+			</td>
+		</tr>
+	</table>
+	<div class="pdf-meta">Daily Inn Executive Cashflow Snapshot &middot; {{ company | e }} &middot; {{ period_text | e }} &middot; {{ currency | e }}</div>
+</div>
+</body>
+</html>
