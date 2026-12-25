@@ -87,7 +87,7 @@
    "bold": 0,
    "collapsible": 0,
    "columns": 0,
-   "default": "Room Charge",
+   "default": "",
    "fetch_if_empty": 0,
    "fieldname": "charge_type",
    "fieldtype": "Data",
