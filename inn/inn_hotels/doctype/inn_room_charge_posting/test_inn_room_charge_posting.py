@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import frappe
-from frappe.utils import add_days
+from frappe.utils import add_days, getdate
 
 from inn.inn_hotels.doctype.inn_move_room.inn_move_room import create_move_room_by_reservation
 from inn.inn_hotels.doctype.inn_room_charge_posting import inn_room_charge_posting as rcp_mod
@@ -1144,33 +1144,66 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(rcp2.already_posted_total, 450000.0)
 
 	def test_posting_endpoints_require_write_permission_for_read_only_roles(self):
-		"""Read-only roles are denied explicitly by both posting/retry endpoints."""
+		"""Read-only roles are denied explicitly, before taking any row lock."""
 		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
 		rcp = self._make_rcp([(rsv, folio)])
 		batch_payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
 		individual_payload = json.dumps([rcp.tobe_posted[0].name])
+		queries = []
+		original_sql = frappe.db.sql
 
-		for index, role in enumerate(("Accounts Manager", "Hotel Reservation User")):
-			user = self._make_user(
-				"_t163p-readonly-{0}@example.com".format(index), [role]
-			)
-			try:
-				frappe.set_user(user)
-				self.assertFalse(
-					frappe.has_permission("Inn Room Charge Posting", "write", doc=rcp.name)
+		def recording_sql(query, *args, **kwargs):
+			queries.append(str(query))
+			return original_sql(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", side_effect=recording_sql):
+			for index, role in enumerate(("Accounts Manager", "Hotel Reservation User")):
+				user = self._make_user(
+					"_t163p-readonly-{0}@example.com".format(index), [role]
 				)
-				with self.assertRaises(frappe.PermissionError):
-					post_room_charges(rcp.name, batch_payload)
-				with self.assertRaises(frappe.PermissionError):
-					post_individual_room_charges(rcp.name, individual_payload)
-			finally:
-				frappe.set_user("Administrator")
+				try:
+					frappe.set_user(user)
+					self.assertFalse(
+						frappe.has_permission("Inn Room Charge Posting", "write", doc=rcp.name)
+					)
+					with self.assertRaises(frappe.PermissionError):
+						post_room_charges(rcp.name, batch_payload)
+					with self.assertRaises(frappe.PermissionError):
+						post_individual_room_charges(rcp.name, individual_payload)
+				finally:
+					frappe.set_user("Administrator")
 
-			self.assertEqual(self._folio_trxs(folio.name), [])
-			self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), 0)
-			rcp.reload()
-			self.assertEqual(len(rcp.tobe_posted), 1)
-			self.assertEqual(len(rcp.already_posted), 0)
+				self.assertEqual(self._folio_trxs(folio.name), [])
+				self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), 0)
+				rcp.reload()
+				self.assertEqual(len(rcp.tobe_posted), 1)
+				self.assertEqual(len(rcp.already_posted), 0)
+
+		lock_queries = [
+			q
+			for q in queries
+			if "for update" in q.lower() or "lock in share mode" in q.lower()
+		]
+		posting_lock_queries = [
+			q
+			for q in lock_queries
+			if any(
+				table in q.lower()
+				for table in (
+					"tabinn room charge posting",
+					"tabinn room charge posted",
+					"tabinn room charge to be posted",
+					"tabinn folio",
+				)
+			)
+		]
+		self.assertEqual(
+			posting_lock_queries,
+			[],
+			msg="read-only role must be denied before the posting row lock: {0}".format(
+				posting_lock_queries
+			),
+		)
 
 	def test_posting_endpoints_allow_stock_frontdesk_posting_roles(self):
 		"""The stock front-office role combination with write on the posting can post."""
@@ -1250,7 +1283,7 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(sum(t.amount for t in trxs), 450000.0)
 
 	def test_posting_batch_takes_single_posting_lock_first_and_no_other_locks(self):
-		"""Exactly one lock is taken: the posting row, before any other batch read."""
+		"""Permission is checked first, then exactly one explicit lock: the posting row."""
 		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
 		rcp = self._make_rcp([(rsv, folio)])
 		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
@@ -1269,10 +1302,14 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			for q in queries
 			if "for update" in q.lower() or "lock in share mode" in q.lower()
 		]
-		# Our batch takes the single posting-row lock first, before any read.
+		# Permission loads the posting doc without a lock first; the first lock
+		# taken by the batch is still the single posting-row lock.
 		self.assertTrue(queries)
 		self.assertIn("tabinn room charge posting", queries[0].lower())
-		self.assertIn("for update", queries[0].lower())
+		self.assertNotIn("for update", queries[0].lower())
+		self.assertTrue(lock_queries)
+		self.assertIn("tabinn room charge posting", lock_queries[0].lower())
+		self.assertIn("for update", lock_queries[0].lower())
 		self.assertTrue(
 			any("tabinn room charge posting" in q.lower() for q in lock_queries)
 		)
@@ -1398,6 +1435,227 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(len(rcp.already_posted), 1)
 		self.assertEqual(len(rcp.tobe_posted), 0)
 		self.assertEqual(rcp.already_posted_total, 450000.0)
+
+	def test_concurrent_cross_posting_same_key_posts_exactly_once(self):
+		"""Two different postings with the same active key: exactly one posts."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		open_rcp = self._make_rcp([(rsv, folio)])
+		closed_rcp = self._make_rcp([(rsv, folio)])
+		closed_rcp.status = "Closed"
+		closed_rcp.flags.ignore_links = True
+		closed_rcp.save(ignore_permissions=True)
+		frappe.db.commit()
+		open_rcp.reload()
+		closed_rcp.reload()
+
+		open_payload = json.dumps([row.as_dict() for row in open_rcp.tobe_posted], default=str)
+		closed_payload = json.dumps(
+			[row.as_dict() for row in closed_rcp.tobe_posted], default=str
+		)
+		error_logs_before = frappe.db.count("Error Log")
+		frappe.db.commit()
+
+		# Reproduce the reviewer's race deterministically: both requests pass the
+		# non-locking idempotency check before either one can insert a snapshot.
+		original_check = rcp_mod._is_room_charge_already_posted
+		barrier = threading.Barrier(2)
+
+		def synchronized_check(*args, **kwargs):
+			result = original_check(*args, **kwargs)
+			barrier.wait(timeout=30)
+			return result
+
+		try:
+			rcp_mod._is_room_charge_already_posted = synchronized_check
+			results, errors = self._run_concurrent_posting(
+				[(open_rcp.name, open_payload), (closed_rcp.name, closed_payload)]
+			)
+		finally:
+			rcp_mod._is_room_charge_already_posted = original_check
+
+		self.assertEqual(errors, [], msg="concurrent posting raised: {0}".format(errors))
+		self.assertEqual(len(results), 2)
+		frappe.db.commit()
+		self.assertEqual(frappe.db.count("Error Log"), error_logs_before)
+		for _, result in results:
+			self.assertNotIn("Deadlock", result)
+			self.assertNotIn("SAVEPOINT", result)
+		skipped = [name for name, result in results if "<b>Skipped</b>" in result]
+		posted = [name for name, result in results if "<b>Skipped</b>" not in result]
+		self.assertEqual(len(posted), 1, msg="posting results: {0}".format(results))
+		self.assertEqual(len(skipped), 1, msg="posting results: {0}".format(results))
+		skipped_result = dict(results)[skipped[0]]
+		self.assertIn("already posted", skipped_result.lower())
+
+		trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(trxs), 3)
+		self.assertEqual([t.transaction_type for t in trxs].count("Room Charge"), 1)
+		self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+		self.assertEqual(len({t.ftb_id for t in trxs}), 1)
+
+		winner = frappe.get_doc("Inn Room Charge Posting", posted[0])
+		loser = frappe.get_doc("Inn Room Charge Posting", skipped[0])
+		self.assertEqual(len(winner.already_posted), 1)
+		self.assertEqual(len(winner.tobe_posted), 0)
+		self.assertEqual(winner.already_posted_total, 450000.0)
+		self.assertEqual(len(loser.already_posted), 0)
+		self.assertEqual(len(loser.tobe_posted), 1)
+		self.assertEqual(loser.already_posted_total, 0.0)
+
+		snapshots = frappe.get_all(
+			"Inn Room Charge Posted",
+			filters={"reservation_id": rsv.name, "parenttype": "Inn Room Charge Posting"},
+			fields=["name", "parent", "audit_date", "charge_type", "is_active"],
+		)
+		self.assertEqual(len(snapshots), 1)
+		self.assertEqual(snapshots[0].parent, posted[0])
+		self.assertEqual(snapshots[0].audit_date, getdate(open_rcp.audit_date))
+		self.assertEqual(snapshots[0].charge_type, "Room Charge")
+		self.assertEqual(snapshots[0].is_active, 1)
+		self.assertIsNotNone(
+			frappe.db.get_value("Inn Room Charge Posted", snapshots[0].name, "active_key")
+		)
+
+	def test_snapshot_unique_index_blocks_duplicate_active_key_and_allows_inactive(self):
+		"""The generated column UNIQUE index is enforced by MariaDB, not only Python."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		rcp.reload()
+		snapshot = rcp.already_posted[0]
+		inserted_names = []
+		insert_sql = """insert into `tabInn Room Charge Posted`
+			(name, creation, modified, modified_by, owner, docstatus, idx,
+			 reservation_id, folio_id, room_id, folio_transaction_id,
+			 audit_date, charge_type, is_active, parent, parentfield, parenttype)
+			values (%s, now(6), now(6), 'Administrator', 'Administrator', 0, 2,
+			 %s, %s, %s, %s, %s, %s, %s, %s, 'already_posted', 'Inn Room Charge Posting')"""
+
+		def insert_snapshot(
+			name,
+			reservation_id,
+			room_id,
+			folio_transaction_id,
+			audit_date,
+			charge_type,
+			is_active,
+		):
+			frappe.db.sql(
+				insert_sql,
+				(
+					name,
+					reservation_id,
+					folio.name,
+					room_id,
+					folio_transaction_id,
+					audit_date,
+					charge_type,
+					is_active,
+					rcp.name,
+				),
+			)
+
+		try:
+			duplicate_name = frappe.generate_hash(length=10)
+			with self.assertRaises(Exception) as duplicate_error:
+				insert_snapshot(
+					duplicate_name,
+					rsv.name,
+					rsv.actual_room_id,
+					snapshot.folio_transaction_id,
+					rcp.audit_date,
+					"Room Charge",
+					1,
+				)
+			self.assertIn("uniq_active_room_charge_key", str(duplicate_error.exception))
+			self.assertFalse(frappe.db.exists("Inn Room Charge Posted", duplicate_name))
+
+			# Multiple inactive rows with the same values are allowed (active_key IS NULL).
+			inactive_1 = frappe.generate_hash(length=10)
+			inactive_2 = frappe.generate_hash(length=10)
+			for name in (inactive_1, inactive_2):
+				insert_snapshot(
+					name,
+					rsv.name,
+					rsv.actual_room_id,
+					snapshot.folio_transaction_id,
+					rcp.audit_date,
+					"Room Charge",
+					0,
+				)
+				inserted_names.append(name)
+				self.assertIsNone(
+					frappe.db.get_value("Inn Room Charge Posted", name, "active_key")
+				)
+
+			# Historical rows with blank snapshot key fields also have active_key NULL.
+			historical_name = frappe.generate_hash(length=10)
+			insert_snapshot(
+				historical_name, None, None, None, None, None, 1
+			)
+			inserted_names.append(historical_name)
+			self.assertIsNone(
+				frappe.db.get_value("Inn Room Charge Posted", historical_name, "active_key")
+			)
+		finally:
+			for name in inserted_names:
+				if frappe.db.exists("Inn Room Charge Posted", name):
+					frappe.db.sql(
+						"delete from `tabInn Room Charge Posted` where name = %s", (name,)
+					)
+			frappe.db.commit()
+
+	def test_batch_skips_duplicate_night_and_continues_remaining_nights(self):
+		"""A duplicate-key night is skipped in its savepoint; later nights still post."""
+		rsv1, folio1 = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_1
+		)
+		rsv2, folio2 = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		first_rcp = self._make_rcp([(rsv1, folio1)])
+		post_room_charges(
+			first_rcp.name,
+			json.dumps([row.as_dict() for row in first_rcp.tobe_posted], default=str),
+		)
+		first_rcp.reload()
+		self.assertEqual(len(first_rcp.already_posted), 1)
+
+		rcp = self._make_rcp([(rsv1, folio1), (rsv2, folio2)])
+		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		error_logs_before = frappe.db.count("Error Log")
+		# Force both nights past the non-locking idempotency check: night 1 then
+		# hits the DB UNIQUE index (already posted by first_rcp), while night 2
+		# must still be posted by the same batch.
+		with patch.object(rcp_mod, "_is_room_charge_already_posted", return_value=False):
+			result = post_room_charges(rcp.name, payload)
+		self.assertEqual(result.count("<b>Skipped</b>"), 1)
+		self.assertIn("already posted", result.lower())
+		self.assertEqual(frappe.db.count("Error Log"), error_logs_before)
+
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(rcp.already_posted[0].reservation_id, rsv2.name)
+		self.assertEqual([row.reservation_id for row in rcp.tobe_posted], [rsv1.name])
+		self.assertEqual(rcp.already_posted_total, 450000.0)
+
+		for folio in (folio1, folio2):
+			trxs = self._folio_trxs(folio.name)
+			self.assertEqual(len(trxs), 3)
+			self.assertEqual([t.transaction_type for t in trxs].count("Room Charge"), 1)
+			self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+		for rsv in (rsv1, rsv2):
+			snapshots = frappe.get_all(
+				"Inn Room Charge Posted",
+				filters={
+					"reservation_id": rsv.name,
+					"parenttype": "Inn Room Charge Posting",
+				},
+				pluck="name",
+			)
+			self.assertEqual(len(snapshots), 1)
 
 	def test_legacy_blank_folio_transaction_snapshot_preserved_and_blocks_duplicate(self):
 		"""A legacy snapshot with blank folio_transaction_id is kept and blocks duplicates."""

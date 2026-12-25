@@ -9,7 +9,7 @@ import math
 
 import frappe
 from frappe.model.document import Document
-from frappe.utils import flt
+from frappe.utils import cint, flt, getdate
 
 from inn.inn_hotels.doctype.inn_audit_log.inn_audit_log import get_last_audit_date
 from inn.inn_hotels.doctype.inn_channel.inn_channel import (
@@ -185,7 +185,15 @@ def _apply_rounding_plug(
 		fdc_folio_trx_tax.save()
 
 
-def _post_single_room_charge(item, parent_id, room_charge_posting_doc, posting_settings, audit_date_str):
+def _post_single_room_charge(
+	item,
+	parent_id,
+	room_charge_posting_doc,
+	posting_settings,
+	audit_date_str,
+	audit_date=None,
+	charge_type='Room Charge',
+):
 	"""Post a single room charge bundle (room, tax, commission, breakfast) and record its snapshot."""
 	reservation_id = item['reservation_id']
 	folio_id = item['folio_id']
@@ -419,10 +427,14 @@ def _post_single_room_charge(item, parent_id, room_charge_posting_doc, posting_s
 		breakfast_charge_folio_trx.amount if breakfast_charge_folio_trx is not None else 0.0
 	)
 	posted.is_exclude_tax = 1 if is_exclude_tax else 0
+	posted.audit_date = getdate(audit_date) if audit_date else None
+	posted.charge_type = charge_type
+	posted.is_active = 1
 	posted.parent = parent_id
 	posted.parentfield = 'already_posted'
 	posted.parenttype = 'Inn Room Charge Posting'
 	room_charge_posting_doc.append('already_posted', posted)
+	_insert_snapshot_now(posted)
 
 	tobe_name = item.get('name')
 	if tobe_name:
@@ -446,6 +458,109 @@ def _resolve_audit_date(room_charge_posting_doc):
 	return audit_date
 
 
+def _snapshot_active_key(reservation_id, room_id, audit_date, charge_type='Room Charge'):
+	"""Python mirror of the generated active_key column expression."""
+	reservation_id = str(reservation_id or '')
+	room_id = str(room_id or '')
+	charge_type = str(charge_type or '')
+	if (
+		not reservation_id.strip()
+		or not room_id.strip()
+		or not audit_date
+		or not charge_type.strip()
+	):
+		return None
+	return '|'.join([reservation_id, room_id, getdate(audit_date).isoformat(), charge_type])
+
+
+def _mark_snapshots_inactive(names):
+	if not names:
+		return
+	frappe.db.sql(
+		"""update `tabInn Room Charge Posted`
+		   set is_active = 0
+		   where name in %s""",
+		(list(names),),
+	)
+
+
+def _deactivate_stale_snapshots_for_key(
+	reservation_id, room_id, audit_date, charge_type='Room Charge'
+):
+	"""Release the active key when only a stale (voided/orphaned) snapshot holds it.
+
+	Active snapshots keep the key so the UNIQUE index can reject a racing
+	duplicate; stale snapshots are marked inactive (active_key becomes NULL) so
+	a corrected re-post is allowed. Callers still rely on the UNIQUE index for
+	the cross-posting race.
+	"""
+	active_key = _snapshot_active_key(reservation_id, room_id, audit_date, charge_type)
+	if not active_key:
+		return []
+	rows = frappe.db.sql(
+		"""select name, folio_transaction_id, reservation_id, room_id, charge_type
+		   from `tabInn Room Charge Posted`
+		   where active_key = %s""",
+		(active_key,),
+		as_dict=True,
+	)
+	stale = [
+		row.name
+		for row in rows
+		if not _is_snapshot_active(row, charge_type=row.charge_type or charge_type)
+	]
+	if stale:
+		_mark_snapshots_inactive(stale)
+	return stale
+
+
+def _insert_snapshot_now(posted):
+	"""Persist the snapshot inside the current per-night savepoint.
+
+	The generated active_key UNIQUE index is checked here, so a cross-posting
+	race raises a duplicate-key error while only this night's side effects are
+	in the savepoint. The batch handler turns that into an "already posted"
+	skip and continues with the rest of the batch.
+	"""
+	try:
+		posted.db_insert()
+	except Exception:
+		# Document.db_insert() wraps a MariaDB unique violation in
+		# UniqueValidationError after msgprinting a field-level message; the
+		# duplicate is an expected race outcome here, so drop that noise.
+		try:
+			message_log = frappe.get_message_log()
+			if message_log and 'unique' in str(message_log[-1]).lower():
+				frappe.clear_last_message()
+		except Exception:
+			pass
+		raise
+
+
+def _is_duplicate_active_snapshot_error(exc):
+	"""Return True when exc is the unique active_key duplicate-key error."""
+	seen = set()
+	stack = [exc]
+	texts = []
+	while stack:
+		current = stack.pop()
+		if id(current) in seen:
+			continue
+		seen.add(id(current))
+		texts.append(str(current))
+		for attr in ('__cause__', '__context__'):
+			cause = getattr(current, attr, None)
+			if isinstance(cause, BaseException):
+				stack.append(cause)
+		for arg in getattr(current, 'args', ()):
+			if isinstance(arg, BaseException):
+				stack.append(arg)
+	text = '\n'.join(texts)
+	return 'uniq_active_room_charge_key' in text or (
+		'active_key' in text and ('Duplicate entry' in text or '1062' in text)
+	)
+
+
 def _is_snapshot_active(row, charge_type='Room Charge'):
 	"""Return True when the snapshot is live or is an unlinked legacy snapshot.
 
@@ -455,6 +570,11 @@ def _is_snapshot_active(row, charge_type='Room Charge'):
 	``folio_transaction_id`` cannot be verified, so treat it conservatively as
 	active: never prune historical rows or allow a duplicate posting for its key.
 	"""
+	is_active = (
+		row.get('is_active', 1) if isinstance(row, dict) else getattr(row, 'is_active', 1)
+	)
+	if is_active is not None and not cint(is_active):
+		return False
 	trx_id = row.get('folio_transaction_id') if isinstance(row, dict) else getattr(row, 'folio_transaction_id', None)
 	trx_id = str(trx_id).strip() if trx_id else ''
 	if not trx_id:
@@ -507,6 +627,7 @@ def _is_room_charge_already_posted(
 		     and rcp.audit_date = %s
 		     and p.reservation_id = %s
 		     and p.room_id = %s
+		     and coalesce(p.is_active, 1) = 1
 		     and (
 		       trim(coalesce(p.folio_transaction_id, '')) = ''
 		       or (
@@ -605,20 +726,27 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 	when a guard skips a broken reservation/night; the UI offers a "Post Pending
 	Rows" action on Closed documents to retry after correction.
 	"""
-	# Take the single explicit posting-row lock first, before any other read in the
-	# batch. Snapshot, folio, transaction and total reads are non-locking; this lock
-	# only serializes work on this posting, with the idempotency check after it.
-	_lock_posting_row(parent_id)
+	# Check document-scoped write permission before taking any lock, so read-only
+	# viewers are denied without acquiring the posting row lock (and without
+	# writing anything). Then take the single explicit posting-row lock; snapshot,
+	# folio, transaction and total reads remain non-locking.
 	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
 	_require_posting_permission(room_charge_posting_doc)
+	_lock_posting_row(parent_id)
 	posting_settings = _load_posting_settings()
 	# Drop stale voided/orphaned snapshots from this document before posting so
 	# they neither block a corrected re-post nor distort already_posted_total.
-	room_charge_posting_doc.already_posted = [
-		row
-		for row in (room_charge_posting_doc.already_posted or [])
-		if _is_snapshot_active(row)
-	]
+	active_already_posted = []
+	stale_already_posted_names = []
+	for row in room_charge_posting_doc.already_posted or []:
+		if _is_snapshot_active(row):
+			active_already_posted.append(row)
+		elif row.name:
+			stale_already_posted_names.append(row.name)
+	room_charge_posting_doc.already_posted = active_already_posted
+	if stale_already_posted_names:
+		_mark_snapshots_inactive(stale_already_posted_names)
+	posting_changed = bool(stale_already_posted_names)
 	audit_date = _resolve_audit_date(room_charge_posting_doc)
 	if not audit_date:
 		audit_date = get_last_audit_date()
@@ -685,18 +813,36 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 					'nothing was posted.'.format(item_name or '(no name)', parent_id)
 				)
 
+			_deactivate_stale_snapshots_for_key(
+				context.get('reservation_id'),
+				context.get('room_id'),
+				audit_date,
+				charge_type='Room Charge',
+			)
+
 			return_value += _post_single_room_charge(
 				item=context,
 				parent_id=parent_id,
 				room_charge_posting_doc=room_charge_posting_doc,
 				posting_settings=posting_settings,
 				audit_date_str=audit_date_str,
+				audit_date=audit_date,
+				charge_type='Room Charge',
 			)
+			posting_changed = True
 			frappe.db.release_savepoint(savepoint)
 		except Exception as exc:
 			frappe.db.rollback(save_point=savepoint)
 			room_charge_posting_doc.already_posted = saved_posted
 			room_charge_posting_doc.tobe_posted = saved_tobe
+			if _is_duplicate_active_snapshot_error(exc):
+				return_value += _format_skipped(
+					context.get('reservation_id') or item_name or '',
+					context.get('room_id') or '',
+					'already posted for audit date {0}; replay skipped '
+					'(no duplicate postings).'.format(audit_date),
+				)
+				continue
 			_log_posting_skipped(context, parent_id, audit_date, exc)
 			return_value += _format_skipped(
 				context.get('reservation_id') or item_name or '',
@@ -705,8 +851,9 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 			)
 			continue
 
-	room_charge_posting_doc.save()
-	calculate_already_posted_total(room_charge_posting_doc.name)
+	if posting_changed:
+		room_charge_posting_doc.save()
+		calculate_already_posted_total(room_charge_posting_doc.name)
 
 	return return_value
 
