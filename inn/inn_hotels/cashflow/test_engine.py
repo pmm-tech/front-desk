@@ -33,8 +33,10 @@ from inn.inn_hotels.cashflow.inflows import (
 	get_manual_inflow_lines,
 	get_unpaid_and_city_ledger_by_channel,
 )
+from inn.inn_hotels.cashflow.gl_utils import gl_closing_exclusion_sql
 from inn.inn_hotels.cashflow.outflows import calculate_outflows
 from inn.inn_hotels.cashflow.summary import (
+	build_cashflow_summary,
 	compute_bank_reconciliation,
 	iter_year_months,
 	resolve_company,
@@ -183,6 +185,7 @@ def _insert_gle(
 	credit=0.0,
 	is_cancelled=0,
 	is_opening="No",
+	voucher_type=None,
 ):
 	name = f"_TZCF_GLE_{frappe.generate_hash(length=12)}"
 	frappe.db.sql(
@@ -191,11 +194,11 @@ def _insert_gle(
 			(name, creation, modified, modified_by, owner, docstatus, idx,
 			 posting_date, account, company, credit, debit,
 			 credit_in_account_currency, debit_in_account_currency,
-			 is_cancelled, is_opening)
+			 is_cancelled, is_opening, voucher_type)
 		VALUES
 			(%(name)s, NOW(), NOW(), 'Administrator', 'Administrator', 1, 0,
 			 %(posting_date)s, %(account)s, %(company)s, %(credit)s, %(debit)s,
-			 %(credit)s, %(debit)s, %(is_cancelled)s, %(is_opening)s)
+			 %(credit)s, %(debit)s, %(is_cancelled)s, %(is_opening)s, %(voucher_type)s)
 		""",
 		{
 			"name": name,
@@ -206,6 +209,7 @@ def _insert_gle(
 			"debit": debit,
 			"is_cancelled": is_cancelled,
 			"is_opening": is_opening,
+			"voucher_type": voucher_type,
 		},
 	)
 	return name
@@ -264,6 +268,8 @@ def _add_folio_transaction(
 	audit_date,
 	mode_of_payment=None,
 	is_void=0,
+	debit_account=None,
+	credit_account=None,
 ):
 	folio.flags.ignore_links = True
 	folio.append(
@@ -275,6 +281,8 @@ def _add_folio_transaction(
 			"audit_date": audit_date,
 			"mode_of_payment": mode_of_payment,
 			"is_void": is_void,
+			"debit_account": debit_account,
+			"credit_account": credit_account,
 		},
 	)
 	folio.save(ignore_permissions=True)
@@ -893,13 +901,18 @@ class TestOutflowEngine(unittest.TestCase):
 			result["unmapped_gl_expenses"],
 			[
 				{
+					"account": self.acc_d,
+					"account_name": "ZCFE Disabled D",
+					"amount": 20_000_000,
+				},
+				{
 					"account": self.acc_u,
 					"account_name": "ZCFE Unmapped U",
 					"amount": 15_000_000,
-				}
+				},
 			],
 		)
-		self.assertEqual(result["unmapped_gl_total"], 15_000_000)
+		self.assertEqual(result["unmapped_gl_total"], 35_000_000)
 
 	def test_outflows_outside_range_are_zero_but_buckets_remain_listed(self):
 		result = calculate_outflows("2027-11-01", "2027-11-30", self.company)
@@ -925,6 +938,160 @@ class TestOutflowEngine(unittest.TestCase):
 		self.assertEqual(len(all_manual), 3)
 		self.assertNotIn("Late OTA", [line["category_label"] for line in all_manual])
 		self.assertEqual(sum(line["amount"] for line in all_manual), 49_000_000)
+
+	def test_period_closing_voucher_entries_are_excluded_from_outflows_and_unmapped(self):
+		extra_gles = []
+		try:
+			extra_gles.append(
+				_insert_gle(
+					self.company,
+					self.acc_a,
+					"2027-11-10",
+					debit=100_000_000,
+				)
+			)
+			extra_gles.append(
+				_insert_gle(
+					self.company,
+					self.acc_a,
+					"2027-11-30",
+					credit=100_000_000,
+					voucher_type="Period Closing Voucher",
+				)
+			)
+			extra_gles.append(
+				_insert_gle(
+					self.company,
+					self.acc_u,
+					"2027-11-11",
+					debit=50_000_000,
+				)
+			)
+			extra_gles.append(
+				_insert_gle(
+					self.company,
+					self.acc_u,
+					"2027-11-30",
+					credit=50_000_000,
+					voucher_type="Period Closing Voucher",
+				)
+			)
+			extra_gles.append(
+				_insert_gle(
+					self.company,
+					self.acc_d,
+					"2027-11-12",
+					debit=20_000_000,
+				)
+			)
+			extra_gles.append(
+				_insert_gle(
+					self.company,
+					self.acc_d,
+					"2027-11-30",
+					credit=20_000_000,
+					voucher_type="Period Closing Voucher",
+				)
+			)
+			result = calculate_outflows("2027-11-01", "2027-11-30", self.company)
+			buckets = {b["bucket_name"]: b for b in result["buckets"]}
+			self.assertEqual(buckets["ZCFE Salary Bucket"]["gl_amount"], 100_000_000)
+			self.assertEqual(
+				[x["account"] for x in buckets["ZCFE Salary Bucket"]["gl_accounts"]],
+				[self.acc_a],
+			)
+			self.assertEqual(
+				result["unmapped_gl_expenses"],
+				[
+					{
+						"account": self.acc_u,
+						"account_name": "ZCFE Unmapped U",
+						"amount": 50_000_000,
+					},
+					{
+						"account": self.acc_d,
+						"account_name": "ZCFE Disabled D",
+						"amount": 20_000_000,
+					},
+				],
+			)
+			self.assertEqual(result["unmapped_gl_total"], 70_000_000)
+		finally:
+			_delete_gles(extra_gles)
+
+	def test_closing_exclusion_sql_adds_is_closing_only_when_column_exists(self):
+		without_flag = gl_closing_exclusion_sql("gle", has_is_closing=False)
+		with_flag = gl_closing_exclusion_sql("gle", has_is_closing=True)
+		self.assertIn("voucher_type", without_flag)
+		self.assertNotIn("is_closing", without_flag)
+		self.assertIn("is_closing", with_flag)
+
+	def test_custom_mid_month_range_is_rejected_for_outflows(self):
+		with self.assertRaises(frappe.ValidationError):
+			calculate_outflows("2027-10-15", "2027-10-20", self.company)
+
+	def test_missing_closing_balance_is_provisional_with_banner_reason(self):
+		# Fixture October is Closed with actual_closing_bank_cash = 0 (missing
+		# representation in Frappe Currency columns).
+		summary = build_cashflow_summary("2027-10-01", "2027-10-31", self.company)
+		recon = summary["reconciliation"]
+		self.assertTrue(summary["period"]["is_provisional"])
+		self.assertTrue(recon["is_provisional"])
+		self.assertFalse(recon["has_closing_anchor"])
+		self.assertIsNone(recon["actual_closing_balance"])
+		self.assertIsNone(recon["selisih_unrecorded"])
+		self.assertEqual(recon["reconciliation_status"], "provisional")
+		self.assertEqual(recon["opening_balance"], 1_000_000_000)
+		self.assertIn(
+			"Closing bank & cash balance is missing",
+			summary["period"]["banner_reason"],
+		)
+		self.assertEqual(
+			summary["period"]["provisional_reasons"],
+			recon["provisional_reasons"],
+		)
+
+	def test_missing_opening_balance_is_provisional_and_not_zero(self):
+		nov = _period_entry(
+			self.company,
+			self.fy,
+			11,
+			status="Closed",
+			opening_bank_cash=None,
+			actual_closing_bank_cash=100_000_000,
+		)
+		try:
+			summary = build_cashflow_summary("2027-11-01", "2027-11-30", self.company)
+			recon = summary["reconciliation"]
+			self.assertTrue(summary["period"]["is_provisional"])
+			self.assertTrue(recon["is_provisional"])
+			self.assertFalse(recon["has_opening_anchor"])
+			self.assertIsNone(recon["opening_balance"])
+			self.assertIsNone(recon["total_cash_available"])
+			self.assertIsNone(recon["expected_sisa_saldo"])
+			self.assertIsNone(recon["expected_sisa_saldo_pct"])
+			self.assertIsNone(recon["selisih_unrecorded"])
+			self.assertEqual(recon["reconciliation_status"], "provisional")
+			self.assertIn(
+				"Opening bank & cash balance is missing",
+				summary["period"]["banner_reason"],
+			)
+		finally:
+			if frappe.db.exists("Inn Cashflow Period Entry", nov.name):
+				frappe.delete_doc(
+					"Inn Cashflow Period Entry",
+					nov.name,
+					force=1,
+					ignore_permissions=True,
+				)
+
+	def test_custom_range_and_one_sided_range_validation(self):
+		with self.assertRaises(frappe.ValidationError):
+			build_cashflow_summary("2027-10-15", "2027-10-20", self.company)
+		with self.assertRaises(frappe.ValidationError):
+			build_cashflow_summary(from_date="2027-10-01", company=self.company)
+		with self.assertRaises(frappe.ValidationError):
+			build_cashflow_summary(to_date="2027-10-31", company=self.company)
 
 
 # ---------------------------------------------------------------------------
@@ -1101,6 +1268,51 @@ class TestInflowEngine(unittest.TestCase):
 
 		outside = get_manual_inflow_lines("2028-04-01", "2028-04-30", self.company)
 		self.assertEqual(outside, [])
+
+	def test_mid_month_inflow_ranges_are_rejected(self):
+		with self.assertRaises(frappe.ValidationError):
+			calculate_inflows("2028-03-10", "2028-03-20", self.company)
+		with self.assertRaises(frappe.ValidationError):
+			get_unpaid_and_city_ledger_by_channel("2028-03-10", "2028-03-20", company=self.company)
+
+	def test_folio_queries_scope_by_company_via_transaction_accounts(self):
+		other_company = "_Test ZCF Scope Other"
+		other_abbr = "ZCFO"
+		scope_channel = "_Test ZCF Scope Channel"
+		_cleanup_stale_test_data(other_company, channel=scope_channel)
+		_delete_test_company(other_company)
+		folio = None
+		try:
+			other_company = _ensure_company(other_company, other_abbr)
+			other_account = _ensure_account(
+				other_company, "ZCFO Room Revenue", root_type="Income"
+			)
+			folio = _make_folio(scope_channel)
+			_add_folio_transaction(
+				folio,
+				"Room Charge",
+				"Debit",
+				500_000,
+				"2028-04-05",
+				debit_account=other_account,
+			)
+			frappe.db.commit()
+
+			own = calculate_inflows("2028-04-01", "2028-04-30", self.company)
+			self.assertEqual(own["gross_revenue"], 0.0)
+			# The existing accountless March fixture (300k) remains visible,
+			# but the other company's 500k April charge is excluded.
+			self.assertEqual(own["open_folio_unpaid"], 300_000)
+			other = calculate_inflows("2028-04-01", "2028-04-30", other_company)
+			self.assertEqual(other["gross_revenue"], 500_000.0)
+			self.assertEqual(other["open_folio_unpaid"], 800_000)
+		finally:
+			if folio and frappe.db.exists("Inn Folio", folio.name):
+				frappe.delete_doc(
+					"Inn Folio", folio.name, force=1, ignore_permissions=True
+				)
+			_cleanup_stale_test_data(other_company, channel=scope_channel)
+			_delete_test_company(other_company)
 
 	def test_channel_breakdown_for_gross_revenue_and_city_ledger_unpaid(self):
 		rows = get_unpaid_and_city_ledger_by_channel(

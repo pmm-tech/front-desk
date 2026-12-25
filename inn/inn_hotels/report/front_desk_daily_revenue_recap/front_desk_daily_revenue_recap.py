@@ -657,25 +657,60 @@ def empty_arrivals():
 # ---------------------------------------------------------------------------
 # Money
 # ---------------------------------------------------------------------------
-def get_money_buckets(from_date, to_date, line_map, tax_service_types, group_by):
+def get_money_buckets(
+    from_date, to_date, line_map, tax_service_types, group_by, company=None
+):
     """Aggregate transactions into ``{date: {channel: {bucket: amount}}}``.
 
     One grouped query for the whole window; classification happens in Python so
     an unmapped transaction type can be surfaced rather than silently dropped.
+
+    When ``company`` is supplied (cashflow engine path), restrict folio rows to
+    transactions whose debit/credit account belongs to that company. Inn Folio
+    Transaction has no company column, so legacy rows with neither account set
+    cannot be attributed and remain visible. The report itself passes no
+    company and keeps its historical site-wide behavior.
     """
-    rows = frappe.db.sql(
+    params = {
+        "unassigned": UNASSIGNED_CHANNEL,
+        "from_date": from_date,
+        "to_date": to_date,
+    }
+    company_clause = ""
+    if company:
+        params["company"] = company
+        company_clause = """
+          and (
+            exists (
+              select 1 from `tabAccount` acc
+              where acc.name = trx.debit_account
+                and acc.company = %(company)s
+            )
+            or exists (
+              select 1 from `tabAccount` acc
+              where acc.name = trx.credit_account
+                and acc.company = %(company)s
+            )
+            or (
+              ifnull(trx.debit_account, '') = ''
+              and ifnull(trx.credit_account, '') = ''
+            )
+          )
         """
+    rows = frappe.db.sql(
+        f"""
         select trx.audit_date, trx.transaction_type, trx.flag, trx.mode_of_payment,
-               coalesce(res.channel, folio.channel, %s) as channel,
+               coalesce(res.channel, folio.channel, %(unassigned)s) as channel,
                sum(trx.amount) as amount
         from `tabInn Folio Transaction` trx
         inner join `tabInn Folio` folio on folio.name = trx.parent
         left join `tabInn Reservation` res on res.name = folio.reservation_id
-        where trx.audit_date between %s and %s
+        where trx.audit_date between %(from_date)s and %(to_date)s
           and trx.is_void = 0
+          {company_clause}
         group by trx.audit_date, trx.transaction_type, trx.flag, trx.mode_of_payment, channel
         """,
-        (UNASSIGNED_CHANNEL, from_date, to_date),
+        params,
         as_dict=True,
     )
 

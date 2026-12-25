@@ -9,16 +9,20 @@ multi-property consolidator:
 * ``get_drilldown`` exposes the underlying GL accounts + manual lines for an
   outflow bucket, or the per-channel breakdown behind ``gross_revenue`` and
   ``city_ledger_unpaid``.
+
+The canonical Phase 3 JSON contract (fields, types, units, provisional and
+variance flags) lives in ``docs/cashflow_dashboard_api.md``.
 """
 
 import frappe
 from frappe import _
-from frappe.utils import getdate
 
 from inn.inn_hotels.cashflow.inflows import get_unpaid_and_city_ledger_by_channel
+from inn.inn_hotels.cashflow.periods import validate_month_aligned_range
 from inn.inn_hotels.cashflow.summary import (
 	SCHEMA_VERSION,
 	build_cashflow_summary,
+	get_period_payload,
 	resolve_company,
 )
 from inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings import (
@@ -50,15 +54,7 @@ def _validate_company_arg(company):
 
 
 def _validate_date_range(from_date, to_date):
-	if not from_date or not to_date:
-		frappe.throw(_("From Date and To Date are required."))
-	start_date = getdate(from_date)
-	end_date = getdate(to_date)
-	if start_date > end_date:
-		frappe.throw(
-			_("From Date ({0}) cannot be after To Date ({1}).").format(start_date, end_date)
-		)
-	return start_date, end_date
+	return validate_month_aligned_range(from_date, to_date)
 
 
 @frappe.whitelist()
@@ -85,16 +81,15 @@ def get_drilldown(from_date, to_date, section, bucket=None, company=None):
 		)
 
 	resolved_company = resolve_company(company)
-	period = {"from_date": str(start_date), "to_date": str(end_date)}
 
 	if section_key in OUTFLOW_BUCKET_SECTIONS:
 		return _outflow_bucket_drilldown(
-			start_date, end_date, section_key, bucket, resolved_company, period
+			start_date, end_date, bucket, resolved_company
 		)
-	return _channel_drilldown(section_key, start_date, end_date, resolved_company, period)
+	return _channel_drilldown(section_key, start_date, end_date, resolved_company)
 
 
-def _outflow_bucket_drilldown(start_date, end_date, section_key, bucket, company, period):
+def _outflow_bucket_drilldown(start_date, end_date, bucket, company):
 	if not bucket:
 		frappe.throw(_("Bucket is required for an outflow bucket drilldown."))
 	if not isinstance(bucket, str):
@@ -121,21 +116,18 @@ def _outflow_bucket_drilldown(start_date, end_date, section_key, bucket, company
 
 	return {
 		"schema_version": SCHEMA_VERSION,
-		"section": section_key,
+		"section": "outflow_bucket",
 		"company": company,
-		"period": {
-			**period,
-			"preset": summary["period"]["preset"],
-			"is_provisional": summary["period"]["is_provisional"],
-		},
+		"period": summary["period"],
 		"bucket": matched,
 		"total_outflows": summary["outflows"]["total_outflows"],
 		"total_cash_available": summary["reconciliation"]["total_cash_available"],
 	}
 
 
-def _channel_drilldown(section_key, start_date, end_date, company, period):
+def _channel_drilldown(section_key, start_date, end_date, company):
 	rows = get_unpaid_and_city_ledger_by_channel(start_date, end_date, company=company)
+	period = get_period_payload(start_date, end_date, company, preset="custom")
 
 	if section_key == "city_ledger_unpaid":
 		rows = [

@@ -170,7 +170,14 @@ class TestInnCashflowPeriodEntry(unittest.TestCase):
 		frappe.db.commit()
 
 	def _insert_gle(
-		self, account, posting_date, credit=0.0, debit=0.0, is_cancelled=0, is_opening="No"
+		self,
+		account,
+		posting_date,
+		credit=0.0,
+		debit=0.0,
+		is_cancelled=0,
+		is_opening="No",
+		voucher_type=None,
 	):
 		name = f"_TCF_GLE_{len(self._created_gle_names) + 1}_{frappe.generate_hash(length=6)}"
 		frappe.db.sql(
@@ -178,11 +185,11 @@ class TestInnCashflowPeriodEntry(unittest.TestCase):
 			INSERT INTO `tabGL Entry`
 				(name, creation, modified, modified_by, owner, docstatus, idx,
 				 posting_date, account, company, credit, debit,
-				 credit_in_account_currency, debit_in_account_currency, is_cancelled, is_opening)
+				 credit_in_account_currency, debit_in_account_currency, is_cancelled, is_opening, voucher_type)
 			VALUES
 				(%(name)s, NOW(), NOW(), 'Administrator', 'Administrator', 1, 0,
 				 %(posting_date)s, %(account)s, %(company)s, %(credit)s, %(debit)s,
-				 %(credit)s, %(debit)s, %(is_cancelled)s, %(is_opening)s)
+				 %(credit)s, %(debit)s, %(is_cancelled)s, %(is_opening)s, %(voucher_type)s)
 			""",
 			{
 				"name": name,
@@ -193,6 +200,7 @@ class TestInnCashflowPeriodEntry(unittest.TestCase):
 				"debit": flt(debit),
 				"is_cancelled": is_cancelled,
 				"is_opening": is_opening,
+				"voucher_type": voucher_type,
 			},
 		)
 		self._created_gle_names.append(name)
@@ -457,6 +465,58 @@ class TestInnCashflowPeriodEntry(unittest.TestCase):
 		)
 		self.assertEqual(flt(total), 18_000_000.0)
 
+	def test_accrued_gl_amount_excludes_period_closing_voucher_entries(self):
+		self._insert_gle(self.pb1_account, "2026-11-05", credit=30_000_000, debit=0)
+		self._insert_gle(
+			self.pb1_account,
+			"2026-11-30",
+			credit=40_000_000,
+			debit=0,
+			voucher_type="Period Closing Voucher",
+		)
+		self._insert_gle(self.sc_account, "2026-11-12", credit=14_000_000, debit=0)
+		self._insert_gle(
+			self.sc_account,
+			"2026-11-30",
+			credit=25_000_000,
+			debit=0,
+			voucher_type="Period Closing Voucher",
+		)
+		self._insert_gle(self.tax_child_a, "2026-11-10", credit=12_000_000, debit=0)
+		self._insert_gle(
+			self.tax_child_a,
+			"2026-11-30",
+			credit=99_000_000,
+			debit=0,
+			voucher_type="Period Closing Voucher",
+		)
+		frappe.db.commit()
+
+		self.assertEqual(
+			flt(
+				get_accrued_gl_amount(
+					self.company, self.pb1_account, date(2026, 11, 1), date(2026, 11, 30)
+				)
+			),
+			30_000_000.0,
+		)
+		self.assertEqual(
+			flt(
+				get_accrued_gl_amount(
+					self.company, self.sc_account, date(2026, 11, 1), date(2026, 11, 30)
+				)
+			),
+			14_000_000.0,
+		)
+		self.assertEqual(
+			flt(
+				get_accrued_gl_amount(
+					self.company, self.tax_group_account, date(2026, 11, 1), date(2026, 11, 30)
+				)
+			),
+			12_000_000.0,
+		)
+
 	def test_get_period_defaults_returns_opening_and_accrued_refs(self):
 		oct_doc = self._make_entry(
 			self.fy_2026,
@@ -481,6 +541,18 @@ class TestInnCashflowPeriodEntry(unittest.TestCase):
 		jul_defaults = get_period_defaults(self.company, self.fy_2026, "07")
 		self.assertIsNone(jul_defaults["opening_bank_cash"])
 		self.assertIsNone(jul_defaults["previous_period_entry"])
+
+	def test_get_period_defaults_does_not_auto_carry_missing_zero_closing_balance(self):
+		oct_doc = self._make_entry(
+			self.fy_2026,
+			10,
+			status="Closed",
+			opening_bank_cash=200_000_000,
+			actual_closing_bank_cash=0,
+		)
+		nov_defaults = get_period_defaults(self.company, self.fy_2026, "11")
+		self.assertEqual(nov_defaults["previous_period_entry"], oct_doc.name)
+		self.assertIsNone(nov_defaults["opening_bank_cash"])
 
 	# ------------------------------------------------------------------
 	# Strict permissions & whitelisted helper guard

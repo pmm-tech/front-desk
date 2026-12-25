@@ -11,6 +11,7 @@ combining manual off-system inflows (e.g. Late OTA bank settlements) from
 """
 
 import frappe
+from frappe import _
 from frappe.utils import flt, getdate
 
 from inn.helper.revenue_lines import (
@@ -23,6 +24,7 @@ from inn.helper.revenue_lines import (
 	get_settings_context,
 	get_tax_service_types,
 )
+from inn.inn_hotels.cashflow.periods import validate_month_aligned_range
 from inn.inn_hotels.report.front_desk_daily_revenue_recap.front_desk_daily_revenue_recap import (
 	GROUP_BY_DATE,
 	GROUP_BY_DATE_CHANNEL,
@@ -33,6 +35,20 @@ from inn.inn_hotels.report.front_desk_daily_revenue_recap.front_desk_daily_reven
 CLASSIFICATION_CITY_LEDGER = "City Ledger"
 CLASSIFICATION_VOUCHER = "Voucher"
 CLASSIFICATION_OTHER_NON_CASH = "Other Non-Cash"
+
+
+def _resolve_company(company):
+	"""Resolve and validate the company that scopes every folio query."""
+	if company:
+		return company
+	resolved = (
+		frappe.db.get_single_value("Inn Cashflow Settings", "default_company")
+		or frappe.db.get_single_value("Global Defaults", "default_company")
+		or frappe.db.get_value("Company", {}, "name")
+	)
+	if not resolved:
+		frappe.throw(_("A Company is required to calculate Executive Cashflow inflows."))
+	return resolved
 
 
 def get_non_cash_mode_map():
@@ -209,35 +225,65 @@ def decompose_inflows(
 	return result
 
 
-def get_open_folio_unpaid_by_channel(to_date):
-	"""Return ``{channel: positive_folio_balance_sum}`` as at ``to_date``."""
+def get_open_folio_unpaid_by_channel(to_date, company=None):
+	"""Return ``{channel: positive_folio_balance_sum}`` as at ``to_date`` for *company*.
+
+	Folio transactions have no ``company`` field, so company scoping uses the
+	owning company of the transaction's debit/credit account when present.
+	Legacy rows with neither account set remain visible (their company cannot be
+	determined from the schema).
+	"""
 	to_date = getdate(to_date)
+	company = _resolve_company(company)
 	rows = frappe.db.sql(
 		"""
 		SELECT channel, COALESCE(SUM(balance), 0) AS unpaid
 		FROM (
-			SELECT trx.parent,
-			       COALESCE(res.channel, folio.channel, %(unassigned)s) AS channel,
-			       SUM(CASE WHEN trx.flag = 'Debit' THEN trx.amount ELSE 0 END)
-			       - SUM(CASE WHEN trx.flag = 'Credit' THEN trx.amount ELSE 0 END) AS balance
-			FROM `tabInn Folio Transaction` trx
-			INNER JOIN `tabInn Folio` folio ON folio.name = trx.parent
+			SELECT COALESCE(res.channel, folio.channel, %(unassigned)s) AS channel,
+			       open_trx.balance
+			FROM (
+				SELECT trx.parent,
+				       SUM(CASE WHEN trx.flag = 'Debit' THEN trx.amount ELSE 0 END)
+				       - SUM(CASE WHEN trx.flag = 'Credit' THEN trx.amount ELSE 0 END) AS balance
+				FROM `tabInn Folio Transaction` trx
+				WHERE trx.is_void = 0
+				  AND trx.audit_date <= %(to_date)s
+				  AND (
+					EXISTS (
+						SELECT 1 FROM `tabAccount` acc
+						WHERE acc.name = trx.debit_account
+						  AND acc.company = %(company)s
+					)
+					OR EXISTS (
+						SELECT 1 FROM `tabAccount` acc
+						WHERE acc.name = trx.credit_account
+						  AND acc.company = %(company)s
+					)
+					OR (
+						IFNULL(trx.debit_account, '') = ''
+						AND IFNULL(trx.credit_account, '') = ''
+					)
+				  )
+				GROUP BY trx.parent
+				HAVING balance > 0
+			) open_trx
+			INNER JOIN `tabInn Folio` folio ON folio.name = open_trx.parent
 			LEFT JOIN `tabInn Reservation` res ON res.name = folio.reservation_id
-			WHERE trx.is_void = 0
-			  AND trx.audit_date <= %(to_date)s
-			GROUP BY trx.parent, channel
-			HAVING balance > 0
 		) open_folios
 		GROUP BY channel
 		""",
-		{"to_date": to_date, "unassigned": UNASSIGNED_CHANNEL},
+		{
+			"to_date": to_date,
+			"unassigned": UNASSIGNED_CHANNEL,
+			"company": company,
+		},
 		as_dict=True,
 	)
 	return {(r.channel or UNASSIGNED_CHANNEL): flt(r.unpaid) for r in rows}
 
 
 def get_manual_inflow_lines(from_date, to_date, company):
-	"""Fetch ``Inflow`` manual lines from ``Inn Cashflow Period Entry`` overlapping the date range."""
+	"""Fetch ``Inflow`` manual lines from period entries fully inside the range."""
 	if not company:
 		return []
 	from_date = getdate(from_date)
@@ -254,8 +300,8 @@ def get_manual_inflow_lines(from_date, to_date, company):
 		INNER JOIN `tabInn Cashflow Period Entry` pe
 			ON pe.name = ml.parent AND ml.parenttype = 'Inn Cashflow Period Entry'
 		WHERE pe.company = %(company)s
-		  AND pe.period_start <= %(to_date)s
-		  AND pe.period_end >= %(from_date)s
+		  AND pe.period_start >= %(from_date)s
+		  AND pe.period_end <= %(to_date)s
 		  AND ml.direction = 'Inflow'
 		ORDER BY pe.period_start ASC, ml.idx ASC
 		""",
@@ -264,20 +310,27 @@ def get_manual_inflow_lines(from_date, to_date, company):
 	)
 
 
-def calculate_inflows(from_date, to_date, company=None):
+def calculate_inflows(from_date, to_date, company=None, require_full_months=True):
 	"""Compute complete Two-Truths inflows for ``(from_date, to_date, company)``."""
-	from_date = getdate(from_date)
-	to_date = getdate(to_date)
+	from_date, to_date = validate_month_aligned_range(
+		from_date, to_date, require_aligned=require_full_months
+	)
+	company = _resolve_company(company)
 
 	context = get_settings_context()
 	line_map = get_line_map(context)
 	tax_service_types = get_tax_service_types(context)
 
 	money_buckets, unmapped_trx_types = get_money_buckets(
-		from_date, to_date, line_map, tax_service_types, GROUP_BY_DATE
+		from_date,
+		to_date,
+		line_map,
+		tax_service_types,
+		GROUP_BY_DATE,
+		company=company,
 	)
 	non_cash_mode_map = get_non_cash_mode_map()
-	unpaid_by_channel = get_open_folio_unpaid_by_channel(to_date)
+	unpaid_by_channel = get_open_folio_unpaid_by_channel(to_date, company=company)
 	open_folio_unpaid = sum(unpaid_by_channel.values())
 	manual_inflow_lines = get_manual_inflow_lines(from_date, to_date, company)
 
@@ -291,21 +344,30 @@ def calculate_inflows(from_date, to_date, company=None):
 	return result
 
 
-def get_unpaid_and_city_ledger_by_channel(from_date, to_date, company=None):
+def get_unpaid_and_city_ledger_by_channel(
+	from_date, to_date, company=None, require_full_months=True
+):
 	"""Return per-channel revenue, cash collected, City Ledger billed, and open folio unpaid breakdown."""
-	from_date = getdate(from_date)
-	to_date = getdate(to_date)
+	from_date, to_date = validate_month_aligned_range(
+		from_date, to_date, require_aligned=require_full_months
+	)
+	company = _resolve_company(company)
 
 	context = get_settings_context()
 	line_map = get_line_map(context)
 	tax_service_types = get_tax_service_types(context)
 
 	money_buckets, _ = get_money_buckets(
-		from_date, to_date, line_map, tax_service_types, GROUP_BY_DATE_CHANNEL
+		from_date,
+		to_date,
+		line_map,
+		tax_service_types,
+		GROUP_BY_DATE_CHANNEL,
+		company=company,
 	)
 	non_cash_mode_map = get_non_cash_mode_map()
 	merged_by_channel = _merge_money_buckets(money_buckets)
-	unpaid_by_channel = get_open_folio_unpaid_by_channel(to_date)
+	unpaid_by_channel = get_open_folio_unpaid_by_channel(to_date, company=company)
 
 	all_channels = sorted(set(merged_by_channel.keys()) | set(unpaid_by_channel.keys()))
 	rows = []

@@ -1,22 +1,29 @@
 # Copyright (c) 2026, PMM and contributors
 # For license information, please see license.txt
-"""Bank-Anchored Executive Cashflow Summary & Reconciliation Engine."""
+"""Bank-Anchored Executive Cashflow Summary & Reconciliation Engine.
+
+The canonical Phase 3 JSON contract (fields, types, units, provisional and
+variance flags) lives in ``docs/cashflow_dashboard_api.md``.
+"""
 
 import calendar
 from datetime import date
 
 import frappe
 from frappe import _
+from frappe.permissions import get_user_permissions
 from frappe.utils import flt, getdate, today
 
 from inn.inn_hotels.cashflow.inflows import calculate_inflows
 from inn.inn_hotels.cashflow.outflows import calculate_outflows
+from inn.inn_hotels.cashflow.periods import validate_month_aligned_range
 from inn.inn_hotels.doctype.inn_cashflow_period_entry.inn_cashflow_period_entry import (
 	get_accrued_references,
 )
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_RECONCILIATION_TOLERANCE = 100000.0
+ZERO_EPSILON = 0.005
 
 
 def safe_percentage(numerator, denominator):
@@ -46,6 +53,7 @@ def resolve_company(company=None):
 	if company:
 		if not frappe.db.exists("Company", company):
 			frappe.throw(_("Company {0} does not exist.").format(frappe.bold(company)))
+		_assert_company_user_permission(company)
 		return company
 
 	resolved = (
@@ -55,7 +63,30 @@ def resolve_company(company=None):
 	)
 	if not resolved:
 		frappe.throw(_("No Company is configured for Executive Cashflow."))
+	_assert_company_user_permission(resolved)
 	return resolved
+
+
+def _assert_company_user_permission(company):
+	"""Enforce Frappe Company User Permissions when the user has restricted companies.
+
+	Role access (``ensure_cashflow_permission``) gates the endpoint; users with
+	Company-level User Permission restrictions must additionally only query a
+	company they are permitted to see. Users with no Company User Permission
+	restrictions retain role-based access to any company.
+	"""
+	user = frappe.session.user
+	if not user or user == "Administrator":
+		return
+	permitted = get_user_permissions(user=user).get("Company")
+	if permitted is None:
+		return
+	allowed = {row.get("doc") or row.get("name") for row in permitted}
+	if company not in allowed:
+		frappe.throw(
+			_("You do not have permission to access Company {0}.").format(frappe.bold(company)),
+			frappe.PermissionError,
+		)
 
 
 def resolve_default_date_range(company):
@@ -110,6 +141,21 @@ def _get_period_entries_in_range(from_date, to_date, company):
 	)
 
 
+def _is_missing_bank_balance(value):
+	"""Return True when a stored bank & cash anchor has no value.
+
+	The Currency columns are NOT NULL with a 0 default in Frappe, so a balance
+	that was never entered arrives as 0 (or None in pure/raw fixtures). Both
+	mean "missing" for reconciliation purposes.
+	"""
+	return value is None or abs(flt(value)) <= ZERO_EPSILON
+
+
+def _entry_label(entry):
+	start = getdate(entry.get("period_start"))
+	return f"{start.year:04d}-{start.month:02d}"
+
+
 def _match_entry_for_month(entries, year, month):
 	last_day = calendar.monthrange(year, month)[1]
 	m_start = date(year, month, 1)
@@ -118,6 +164,114 @@ def _match_entry_for_month(entries, year, month):
 		if getdate(entry.period_start) <= m_end and getdate(entry.period_end) >= m_start:
 			return entry
 	return None
+
+
+def _evaluate_period_state(from_date, to_date, period_entries):
+	"""Evaluate Closed/Draft months, anchors and provisional reasons for a range."""
+	from_date = getdate(from_date)
+	to_date = getdate(to_date)
+	months = list(iter_year_months(from_date, to_date))
+
+	closed_months = []
+	open_or_missing_months = []
+	provisional_reasons = []
+	for y, m in months:
+		label = f"{y:04d}-{m:02d}"
+		entry = _match_entry_for_month(period_entries, y, m)
+		if entry and entry.status == "Closed":
+			closed_months.append(label)
+		else:
+			open_or_missing_months.append(label)
+			if entry:
+				provisional_reasons.append(
+					f"Period {label} is {entry.status or 'Draft'}, not Closed."
+				)
+			else:
+				provisional_reasons.append(f"No period entry exists for {label}.")
+
+	first_y, first_m = months[0]
+	last_y, last_m = months[-1]
+	first_entry = _match_entry_for_month(period_entries, first_y, first_m)
+	last_entry = _match_entry_for_month(period_entries, last_y, last_m)
+
+	opening_missing = bool(
+		first_entry is not None and _is_missing_bank_balance(first_entry.get("opening_bank_cash"))
+	)
+	closing_missing = bool(
+		last_entry is not None
+		and last_entry.status == "Closed"
+		and _is_missing_bank_balance(last_entry.get("actual_closing_bank_cash"))
+	)
+	has_opening_anchor = bool(first_entry is not None and not opening_missing)
+	has_closing_anchor = bool(
+		last_entry is not None and last_entry.status == "Closed" and not closing_missing
+	)
+
+	if opening_missing:
+		provisional_reasons.append(
+			"Opening bank & cash balance is missing for period "
+			f"{_entry_label(first_entry)} ({first_entry.name})."
+		)
+	if closing_missing:
+		provisional_reasons.append(
+			"Closing bank & cash balance is missing for Closed period "
+			f"{_entry_label(last_entry)} ({last_entry.name})."
+		)
+
+	boundary_aligned = bool(
+		first_entry is not None
+		and last_entry is not None
+		and getdate(first_entry.period_start) == from_date
+		and getdate(last_entry.period_end) == to_date
+	)
+	if first_entry is not None and last_entry is not None and not boundary_aligned:
+		provisional_reasons.append(
+			f"Date range {from_date} to {to_date} does not align with period "
+			f"boundaries ({getdate(first_entry.period_start)} to "
+			f"{getdate(last_entry.period_end)})."
+		)
+
+	is_provisional = bool(
+		open_or_missing_months
+		or not has_opening_anchor
+		or not has_closing_anchor
+		or not boundary_aligned
+	)
+	return {
+		"first_entry": first_entry,
+		"last_entry": last_entry,
+		"closed_months": closed_months,
+		"open_or_missing_months": open_or_missing_months,
+		"provisional_reasons": provisional_reasons,
+		"has_opening_anchor": has_opening_anchor,
+		"has_closing_anchor": has_closing_anchor,
+		"opening_missing": opening_missing,
+		"closing_missing": closing_missing,
+		"boundary_aligned": boundary_aligned,
+		"is_provisional": is_provisional,
+	}
+
+
+def build_period_payload(from_date, to_date, period_entries, preset="custom"):
+	"""Return the canonical ``period`` contract shared by summary and drilldowns."""
+	state = _evaluate_period_state(from_date, to_date, period_entries)
+	reasons = state["provisional_reasons"]
+	return {
+		"from_date": str(getdate(from_date)),
+		"to_date": str(getdate(to_date)),
+		"preset": preset,
+		"is_provisional": state["is_provisional"],
+		"closed_months": state["closed_months"],
+		"open_or_missing_months": state["open_or_missing_months"],
+		"provisional_reasons": reasons,
+		"banner_reason": " ".join(reasons) if state["is_provisional"] else "",
+	}
+
+
+def get_period_payload(from_date, to_date, company, preset="custom"):
+	"""Load period entries for *company* and return the canonical ``period`` payload."""
+	entries = _get_period_entries_in_range(from_date, to_date, company)
+	return build_period_payload(from_date, to_date, entries, preset=preset)
 
 
 def compute_bank_reconciliation(
@@ -131,49 +285,42 @@ def compute_bank_reconciliation(
 	"""Pure bank-anchor reconciliation across single-month or multi-month YTD ranges."""
 	from_date = getdate(from_date)
 	to_date = getdate(to_date)
-	months = list(iter_year_months(from_date, to_date))
+	state = _evaluate_period_state(from_date, to_date, period_entries)
+	first_entry = state["first_entry"]
+	last_entry = state["last_entry"]
+	has_opening_anchor = state["has_opening_anchor"]
+	has_closing_anchor = state["has_closing_anchor"]
+	is_provisional = state["is_provisional"]
 
-	closed_months = []
-	open_or_missing_months = []
-	for y, m in months:
-		label = f"{y:04d}-{m:02d}"
-		entry = _match_entry_for_month(period_entries, y, m)
-		if entry and entry.status == "Closed":
-			closed_months.append(label)
-		else:
-			open_or_missing_months.append(label)
+	if first_entry is None:
+		# No period entry at all: preserve the historical zero-opening fallback
+		# while still marking the result provisional through the missing months.
+		opening_balance = 0.0
+	elif has_opening_anchor:
+		opening_balance = flt(first_entry.opening_bank_cash)
+	else:
+		opening_balance = None
 
-	first_y, first_m = months[0]
-	last_y, last_m = months[-1]
-	first_entry = _match_entry_for_month(period_entries, first_y, first_m)
-	last_entry = _match_entry_for_month(period_entries, last_y, last_m)
-
-	has_opening_anchor = first_entry is not None
-	opening_balance = flt(first_entry.opening_bank_cash) if first_entry else 0.0
-
-	has_closing_anchor = bool(last_entry and last_entry.status == "Closed")
 	actual_closing_balance = (
-		flt(last_entry.actual_closing_bank_cash) if has_closing_anchor else None
+		flt(last_entry.actual_closing_bank_cash)
+		if has_closing_anchor and last_entry is not None
+		else None
 	)
 
-	# Provisional if any calendar month in range lacks a Closed entry, or if the
-	# requested date slice does not align with the closed anchor period boundaries.
-	boundary_aligned = bool(
-		first_entry
-		and last_entry
-		and getdate(first_entry.period_start) == from_date
-		and getdate(last_entry.period_end) == to_date
-	)
-	is_provisional = bool(open_or_missing_months) or not has_closing_anchor or not boundary_aligned
-
-	total_cash_available = opening_balance + flt(total_cash_in)
-	expected_sisa_saldo = total_cash_available - flt(total_outflows)
+	if opening_balance is None:
+		total_cash_available = None
+		expected_sisa_saldo = None
+		expected_sisa_saldo_pct = None
+	else:
+		total_cash_available = opening_balance + flt(total_cash_in)
+		expected_sisa_saldo = total_cash_available - flt(total_outflows)
+		expected_sisa_saldo_pct = safe_percentage(expected_sisa_saldo, total_cash_available)
 	tolerance = flt(reconciliation_tolerance)
 
 	if is_provisional:
 		selisih_unrecorded = (
 			actual_closing_balance - expected_sisa_saldo
-			if actual_closing_balance is not None
+			if actual_closing_balance is not None and expected_sisa_saldo is not None
 			else None
 		)
 		reconciliation_status = "provisional"
@@ -188,7 +335,7 @@ def compute_bank_reconciliation(
 		"total_cash_available": total_cash_available,
 		"total_outflows": flt(total_outflows),
 		"expected_sisa_saldo": expected_sisa_saldo,
-		"expected_sisa_saldo_pct": safe_percentage(expected_sisa_saldo, total_cash_available),
+		"expected_sisa_saldo_pct": expected_sisa_saldo_pct,
 		"actual_closing_balance": actual_closing_balance,
 		"selisih_unrecorded": selisih_unrecorded,
 		"reconciliation_tolerance": tolerance,
@@ -196,8 +343,12 @@ def compute_bank_reconciliation(
 		"is_provisional": is_provisional,
 		"has_opening_anchor": has_opening_anchor,
 		"has_closing_anchor": has_closing_anchor,
-		"closed_months": closed_months,
-		"open_or_missing_months": open_or_missing_months,
+		"closed_months": state["closed_months"],
+		"open_or_missing_months": state["open_or_missing_months"],
+		"provisional_reasons": state["provisional_reasons"],
+		"banner_reason": (
+			" ".join(state["provisional_reasons"]) if state["is_provisional"] else ""
+		),
 	}
 
 
@@ -208,10 +359,7 @@ def build_cashflow_summary(from_date=None, to_date=None, company=None):
 	if not from_date and not to_date:
 		start_date, end_date, preset = resolve_default_date_range(resolved_company)
 	else:
-		start_date = getdate(from_date or to_date)
-		end_date = getdate(to_date or from_date)
-		if start_date > end_date:
-			frappe.throw(_("From Date ({0}) cannot be after To Date ({1}).").format(start_date, end_date))
+		start_date, end_date = validate_month_aligned_range(from_date, to_date)
 		preset = "custom"
 
 	settings = frappe.get_single("Inn Cashflow Settings")
@@ -225,8 +373,19 @@ def build_cashflow_summary(from_date=None, to_date=None, company=None):
 	hotel_subtitle = (settings.hotel_subtitle or "").strip() or "Executive Cashflow Summary"
 
 	period_entries = _get_period_entries_in_range(start_date, end_date, resolved_company)
-	inflows = calculate_inflows(start_date, end_date, company=resolved_company)
-	outflows = calculate_outflows(start_date, end_date, company=resolved_company)
+	require_full_months = preset == "custom"
+	inflows = calculate_inflows(
+		start_date,
+		end_date,
+		company=resolved_company,
+		require_full_months=require_full_months,
+	)
+	outflows = calculate_outflows(
+		start_date,
+		end_date,
+		company=resolved_company,
+		require_full_months=require_full_months,
+	)
 	recon = compute_bank_reconciliation(
 		from_date=start_date,
 		to_date=end_date,
@@ -242,6 +401,9 @@ def build_cashflow_summary(from_date=None, to_date=None, company=None):
 	outflows["total_outflows_pct"] = safe_percentage(outflows["total_outflows"], total_cash_available)
 
 	accrued_refs = get_accrued_references(resolved_company, start_date, end_date)
+	period_payload = build_period_payload(
+		start_date, end_date, period_entries, preset=preset
+	)
 
 	return {
 		"schema_version": SCHEMA_VERSION,
@@ -249,14 +411,7 @@ def build_cashflow_summary(from_date=None, to_date=None, company=None):
 		"hotel_title": hotel_title,
 		"hotel_subtitle": hotel_subtitle,
 		"currency": currency,
-		"period": {
-			"from_date": str(start_date),
-			"to_date": str(end_date),
-			"preset": preset,
-			"is_provisional": recon["is_provisional"],
-			"closed_months": recon["closed_months"],
-			"open_or_missing_months": recon["open_or_missing_months"],
-		},
+		"period": period_payload,
 		"inflows": inflows,
 		"outflows": outflows,
 		"reconciliation": {
@@ -272,6 +427,8 @@ def build_cashflow_summary(from_date=None, to_date=None, company=None):
 			"is_provisional": recon["is_provisional"],
 			"has_opening_anchor": recon["has_opening_anchor"],
 			"has_closing_anchor": recon["has_closing_anchor"],
+			"provisional_reasons": recon["provisional_reasons"],
+			"banner_reason": recon["banner_reason"],
 		},
 		"accrued_references": {
 			"pb1_accrued": accrued_refs["accrued_pb1_reference"],

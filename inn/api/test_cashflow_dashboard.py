@@ -243,6 +243,8 @@ class TestCashflowDashboardApi(unittest.TestCase):
 				"is_provisional": False,
 				"closed_months": ["2029-01", "2029-02", "2029-03"],
 				"open_or_missing_months": [],
+				"provisional_reasons": [],
+				"banner_reason": "",
 			},
 		)
 		inflows = payload["inflows"]
@@ -370,7 +372,22 @@ class TestCashflowDashboardApi(unittest.TestCase):
 			bucket=self.bucket.name,
 			company=self.company,
 		)
+		self.assertEqual(alias["section"], "outflow_bucket")
 		self.assertEqual(alias["bucket"]["total_amount"], 350_000_000)
+		self.assertEqual(alias["period"], detail["period"])
+		self.assertEqual(
+			set(detail["period"]),
+			{
+				"from_date",
+				"to_date",
+				"preset",
+				"is_provisional",
+				"closed_months",
+				"open_or_missing_months",
+				"provisional_reasons",
+				"banner_reason",
+			},
+		)
 
 	def test_drilldown_gross_revenue_per_channel_breakdown(self):
 		detail = get_drilldown(
@@ -380,7 +397,19 @@ class TestCashflowDashboardApi(unittest.TestCase):
 			company=self.company,
 		)
 		self.assertEqual(detail["section"], "gross_revenue")
-		self.assertEqual(detail["period"], {"from_date": "2029-05-01", "to_date": "2029-05-31"})
+		self.assertEqual(
+			detail["period"],
+			{
+				"from_date": "2029-05-01",
+				"to_date": "2029-05-31",
+				"preset": "custom",
+				"is_provisional": True,
+				"closed_months": [],
+				"open_or_missing_months": ["2029-05"],
+				"provisional_reasons": ["No period entry exists for 2029-05."],
+				"banner_reason": "No period entry exists for 2029-05.",
+			},
+		)
 		channels = {row["channel"]: row for row in detail["channels"]}
 		self.assertEqual(set(channels), {CHANNEL, CHANNEL_CASH})
 		api_channel = channels[CHANNEL]
@@ -451,6 +480,116 @@ class TestCashflowDashboardApi(unittest.TestCase):
 			)
 		frappe.set_user("Administrator")
 
+	def test_company_user_permission_restricts_company_queries(self):
+		perm = frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": self.am_user,
+				"allow": "Company",
+				"for_value": self.empty_company,
+			}
+		)
+		perm.insert(ignore_permissions=True)
+		frappe.db.commit()
+		try:
+			frappe.set_user(self.am_user)
+			payload = get_summary(company=self.empty_company)
+			self.assertEqual(payload["company"], self.empty_company)
+			with self.assertRaises(frappe.PermissionError):
+				get_summary(
+					from_date="2029-01-01",
+					to_date="2029-01-31",
+					company=self.company,
+				)
+			with self.assertRaises(frappe.PermissionError):
+				get_drilldown(
+					"2029-01-01",
+					"2029-01-31",
+					"gross_revenue",
+					company=self.company,
+				)
+		finally:
+			frappe.set_user("Administrator")
+			if frappe.db.exists("User Permission", perm.name):
+				frappe.delete_doc(
+					"User Permission", perm.name, force=1, ignore_permissions=True
+				)
+			frappe.db.commit()
+
+	def test_missing_closing_balance_is_provisional_with_banner_reason(self):
+		may = _period_entry(
+			self.company,
+			self.fy,
+			5,
+			status="Closed",
+			opening_bank_cash=400_000_000,
+			actual_closing_bank_cash=None,
+		)
+		try:
+			payload = get_summary(
+				from_date="2029-05-01",
+				to_date="2029-05-31",
+				company=self.company,
+			)
+			recon = payload["reconciliation"]
+			self.assertTrue(payload["period"]["is_provisional"])
+			self.assertTrue(recon["is_provisional"])
+			self.assertFalse(recon["has_closing_anchor"])
+			self.assertIsNone(recon["actual_closing_balance"])
+			self.assertIsNone(recon["selisih_unrecorded"])
+			self.assertEqual(recon["reconciliation_status"], "provisional")
+			self.assertEqual(recon["opening_balance"], 400_000_000)
+			self.assertIn(
+				"Closing bank & cash balance is missing",
+				payload["period"]["banner_reason"],
+			)
+		finally:
+			if frappe.db.exists("Inn Cashflow Period Entry", may.name):
+				frappe.delete_doc(
+					"Inn Cashflow Period Entry",
+					may.name,
+					force=1,
+					ignore_permissions=True,
+				)
+
+	def test_missing_opening_balance_is_provisional_and_not_zero(self):
+		jun = _period_entry(
+			self.company,
+			self.fy,
+			6,
+			status="Closed",
+			opening_bank_cash=None,
+			actual_closing_bank_cash=500_000_000,
+		)
+		try:
+			payload = get_summary(
+				from_date="2029-06-01",
+				to_date="2029-06-30",
+				company=self.company,
+			)
+			recon = payload["reconciliation"]
+			self.assertTrue(payload["period"]["is_provisional"])
+			self.assertTrue(recon["is_provisional"])
+			self.assertFalse(recon["has_opening_anchor"])
+			self.assertIsNone(recon["opening_balance"])
+			self.assertIsNone(recon["total_cash_available"])
+			self.assertIsNone(recon["expected_sisa_saldo"])
+			self.assertIsNone(recon["expected_sisa_saldo_pct"])
+			self.assertIsNone(recon["selisih_unrecorded"])
+			self.assertEqual(recon["reconciliation_status"], "provisional")
+			self.assertIn(
+				"Opening bank & cash balance is missing",
+				payload["period"]["banner_reason"],
+			)
+		finally:
+			if frappe.db.exists("Inn Cashflow Period Entry", jun.name):
+				frappe.delete_doc(
+					"Inn Cashflow Period Entry",
+					jun.name,
+					force=1,
+					ignore_permissions=True,
+				)
+
 	def test_validation_errors_for_bad_arguments(self):
 		with self.assertRaises(frappe.ValidationError):
 			get_summary(company=123)
@@ -482,4 +621,21 @@ class TestCashflowDashboardApi(unittest.TestCase):
 		with self.assertRaises(frappe.ValidationError):
 			get_drilldown(
 				"2029-01-01", "2029-01-31", "outflow_bucket", bucket=123, company=self.company
+			)
+		with self.assertRaises(frappe.ValidationError):
+			get_summary(
+				from_date="2029-01-01", company=self.company
+			)
+		with self.assertRaises(frappe.ValidationError):
+			get_summary(
+				from_date="2029-01-15",
+				to_date="2029-01-20",
+				company=self.company,
+			)
+		with self.assertRaises(frappe.ValidationError):
+			get_drilldown(
+				"2029-01-15",
+				"2029-01-20",
+				"gross_revenue",
+				company=self.company,
 			)

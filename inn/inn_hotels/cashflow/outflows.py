@@ -1,10 +1,12 @@
 # Copyright (c) 2026, PMM and contributors
 # For license information, please see license.txt
-"""Hybrid Outflow aggregation & Unmapped Active GL Expense guard."""
+"""Hybrid Outflow aggregation & Unmapped GL Expense guard."""
 
 import frappe
 from frappe.utils import cint, flt, getdate
 
+from inn.inn_hotels.cashflow.gl_utils import gl_closing_exclusion_sql
+from inn.inn_hotels.cashflow.periods import validate_month_aligned_range
 from inn.inn_hotels.doctype.inn_cashflow_bucket.inn_cashflow_bucket import (
 	expand_account_tree,
 	get_effective_bucket_accounts,
@@ -74,9 +76,10 @@ def _get_active_buckets(company):
 
 
 def _get_gl_expense_totals_by_account(from_date, to_date, company, accounts=None):
-	"""Return ``{account: {account_name, amount}}`` for non-opening, non-cancelled GL movements.
+	"""Return ``{account: {account_name, amount}}`` for operating GL movements.
 
-	Net expense amount is ``SUM(debit - credit)``.
+	Excludes cancelled, opening and Period Closing Voucher GL entries. Net
+	expense amount is ``SUM(debit - credit)``.
 	"""
 	if not company:
 		return {}
@@ -104,6 +107,7 @@ def _get_gl_expense_totals_by_account(from_date, to_date, company, accounts=None
 		INNER JOIN `tabAccount` acc ON acc.name = gle.account
 		WHERE gle.is_cancelled = 0
 		  AND IFNULL(gle.is_opening, 'No') = 'No'
+		  {gl_closing_exclusion_sql("gle")}
 		  AND gle.company = %(company)s
 		  AND acc.company = %(company)s
 		  AND acc.is_group = 0
@@ -128,7 +132,11 @@ def _get_gl_expense_totals_by_account(from_date, to_date, company, accounts=None
 
 
 def _get_manual_outflow_lines(from_date, to_date, company):
-	"""Fetch ``Outflow`` manual lines from ``Inn Cashflow Period Entry`` overlapping the date range."""
+	"""Fetch ``Outflow`` manual lines from period entries fully inside the range.
+
+	Manual lines are stored at month level, so an entry only belongs to a
+	range when its whole period is included.
+	"""
 	if not company:
 		return []
 	return frappe.db.sql(
@@ -144,8 +152,8 @@ def _get_manual_outflow_lines(from_date, to_date, company):
 		INNER JOIN `tabInn Cashflow Period Entry` pe
 			ON pe.name = ml.parent AND ml.parenttype = 'Inn Cashflow Period Entry'
 		WHERE pe.company = %(company)s
-		  AND pe.period_start <= %(to_date)s
-		  AND pe.period_end >= %(from_date)s
+		  AND pe.period_start >= %(from_date)s
+		  AND pe.period_end <= %(to_date)s
 		  AND ml.direction = 'Outflow'
 		ORDER BY pe.period_start ASC, ml.idx ASC
 		""",
@@ -158,10 +166,11 @@ def _get_manual_outflow_lines(from_date, to_date, company):
 	)
 
 
-def calculate_outflows(from_date, to_date, company):
-	"""Aggregate hybrid GL + Manual outflows by active bucket and detect unmapped active Expense GLs."""
-	from_date = getdate(from_date)
-	to_date = getdate(to_date)
+def calculate_outflows(from_date, to_date, company, require_full_months=True):
+	"""Aggregate hybrid GL + Manual outflows by active bucket and detect unmapped Expense GLs."""
+	from_date, to_date = validate_month_aligned_range(
+		from_date, to_date, require_aligned=require_full_months
+	)
 
 	active_buckets = _get_active_buckets(company)
 	manual_rows = _get_manual_outflow_lines(from_date, to_date, company)
@@ -277,13 +286,12 @@ def calculate_outflows(from_date, to_date, company):
 		)
 
 	# Unmapped Active GL Expenses Guard: any leaf Expense account with non-zero movement
-	# not assigned to any active bucket and not explicitly excluded
+	# not assigned to any active bucket and not explicitly excluded. Disabled accounts
+	# are intentionally included: historical GL movement must stay auditable.
 	covered_accounts = all_mapped_leaves | all_excluded_leaves
 	unmapped_gl_expenses = []
 	for acc, row in all_gl_in_range.items():
 		if row.get("root_type") != "Expense":
-			continue
-		if cint(row.get("disabled")):
 			continue
 		if acc in covered_accounts:
 			continue
