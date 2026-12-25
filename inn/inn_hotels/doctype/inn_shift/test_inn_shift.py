@@ -242,3 +242,156 @@ class TestInnShiftWindowBounding(unittest.TestCase):
 			inn_shift.resolve_shift_window_start(TEST_PREFIX + "DOES_NOT_EXIST", None),
 			get_datetime(today()),
 		)
+
+	def test_get_last_closed_shift_does_not_hydrate_full_doc(self):
+		"""Reading the last closed shift must use a lightweight query, never frappe.get_doc."""
+		shift_name = TEST_PREFIX + "LIGHT_CLOSED"
+		t_in = datetime(2026, 12, 24, 8, 0, 0)
+		t_out = datetime(2026, 12, 24, 16, 0, 0)
+		self._insert_shift(shift_name, status="Closed", time_in=t_in, time_out=t_out, creation=t_in)
+		frappe.db.commit()
+
+		with patch.object(frappe, "get_doc", side_effect=AssertionError("frappe.get_doc must not be called")):
+			last_shift = inn_shift.get_last_closed_shift()
+
+		self.assertIsNotNone(last_shift)
+		self.assertTrue(last_shift.get("time_out"))
+
+	def test_old_reopened_shift_uses_prior_closed_shift_not_newer_closed_shift(self):
+		"""Reopening an older shift while a newer shift is Closed must bind to the shift before it."""
+		base = get_datetime(today()) - timedelta(days=3)
+		s1_in, s1_out = base + timedelta(hours=8), base + timedelta(hours=16)
+		s2_in = base + timedelta(days=1, hours=8)
+		s3_in, s3_out = base + timedelta(days=2, hours=8), base + timedelta(days=2, hours=16)
+
+		s1 = TEST_PREFIX + "REOPEN_S1"
+		s2 = TEST_PREFIX + "REOPEN_S2"
+		s3 = TEST_PREFIX + "REOPEN_S3"
+		self._insert_shift(s1, status="Closed", time_in=s1_in, time_out=s1_out, creation=s1_in)
+		self._insert_shift(s2, status="Open", time_in=s2_in, time_out=None, creation=s2_in)
+		self._insert_shift(s3, status="Closed", time_in=s3_in, time_out=s3_out, creation=s3_in)
+
+		# Seed old (before S1 closed) and S2's own transactions (day -2 10:00, BEFORE S3 closed)
+		self._seed_transactions(
+			old_ts=s1_out - timedelta(hours=2),
+			new_ts=s2_in + timedelta(hours=2),
+		)
+
+		ctx = inn_shift.get_shift_context(s2)
+		self.assertFalse(ctx["is_first_shift"])
+		self.assertEqual(get_datetime(ctx["last_shift_time"]), s1_out)
+
+		payments = inn_shift.get_consolidated_payments(s2, ctx["last_shift_time"], PAYMENT_TYPES)
+		refunds = inn_shift.get_consolidated_refunds(s2, ctx["last_shift_time"])
+		self.assertEqual(
+			self._test_names(payments),
+			{TEST_PREFIX + "PAY_NEW_G", TEST_PREFIX + "PAY_NEW_M"},
+		)
+		self.assertEqual(
+			self._test_names(refunds),
+			{TEST_PREFIX + "REF_NEW_G", TEST_PREFIX + "REF_NEW_M"},
+		)
+
+	def test_oldest_reopened_shift_falls_back_to_own_time_in_when_newer_shift_closed(self):
+		"""If the earliest shift is reopened while a newer shift is Closed, fall back to its own time_in."""
+		# Place S1 earlier than any existing shift in the site DB.
+		s1_in = datetime(2010, 1, 1, 8, 0, 0)
+		s2_in = datetime(2010, 1, 2, 8, 0, 0)
+		s2_out = datetime(2010, 1, 2, 16, 0, 0)
+		s1 = TEST_PREFIX + "EARLIEST_S1"
+		s2 = TEST_PREFIX + "EARLIEST_S2"
+		self._insert_shift(s1, status="Open", time_in=s1_in, time_out=None, creation=s1_in)
+		self._insert_shift(s2, status="Closed", time_in=s2_in, time_out=s2_out, creation=s2_in)
+		frappe.db.commit()
+
+		ctx = inn_shift.get_shift_context(s1)
+		self.assertTrue(ctx["is_first_shift"])
+		self.assertEqual(get_datetime(ctx["last_shift_time"]), s1_in)
+
+	def test_midnight_spanning_shift_preserves_pre_and_post_midnight_transactions(self):
+		"""A night shift crossing midnight retains both yesterday's late and today's early transactions."""
+		midnight = get_datetime(today())
+		prev_closed_out = midnight - timedelta(hours=1)        # yesterday 23:00
+		shift_open = midnight - timedelta(minutes=55)          # yesterday 23:05
+		before_shift_ts = midnight - timedelta(hours=4)        # yesterday 20:00 (excluded)
+		pre_midnight_ts = midnight - timedelta(minutes=30)     # yesterday 23:30 (included)
+		post_midnight_ts = midnight + timedelta(hours=1, minutes=15)  # today 01:15 (included)
+
+		s_prev = TEST_PREFIX + "MID_PREV"
+		s_night = TEST_PREFIX + "MID_NIGHT"
+		self._insert_shift(
+			s_prev,
+			status="Closed",
+			time_in=prev_closed_out - timedelta(hours=8),
+			time_out=prev_closed_out,
+			creation=prev_closed_out - timedelta(hours=8),
+		)
+		self._insert_shift(s_night, status="Open", time_in=shift_open, time_out=None, creation=shift_open)
+
+		rsv = TEST_PREFIX + "RSV_MID"
+		gf = TEST_PREFIX + "FG_MID"
+		self._insert_reservation(rsv, status="In House")
+		self._insert_folio(gf, folio_type="Guest", status="Open", reservation_id=rsv)
+		self._insert_trx(TEST_PREFIX + "PAY_BEFORE", gf, "Payment", 10000, before_shift_ts)
+		self._insert_trx(TEST_PREFIX + "PAY_PRE_MID", gf, "Payment", 20000, pre_midnight_ts)
+		self._insert_trx(TEST_PREFIX + "PAY_POST_MID", gf, "Payment", 30000, post_midnight_ts)
+		self._insert_trx(TEST_PREFIX + "REF_BEFORE", gf, "Refund", 5000, before_shift_ts)
+		self._insert_trx(TEST_PREFIX + "REF_PRE_MID", gf, "Refund", 6000, pre_midnight_ts)
+		self._insert_trx(TEST_PREFIX + "REF_POST_MID", gf, "Refund", 7000, post_midnight_ts)
+		frappe.db.commit()
+
+		# Case 1: with prior closed shift
+		ctx = inn_shift.get_shift_context(s_night)
+		self.assertEqual(get_datetime(ctx["last_shift_time"]), prev_closed_out)
+		payments = inn_shift.get_consolidated_payments(s_night, ctx["last_shift_time"], PAYMENT_TYPES)
+		refunds = inn_shift.get_consolidated_refunds(s_night, ctx["last_shift_time"])
+		self.assertEqual(
+			self._test_names(payments),
+			{TEST_PREFIX + "PAY_PRE_MID", TEST_PREFIX + "PAY_POST_MID"},
+		)
+		self.assertEqual(
+			self._test_names(refunds),
+			{TEST_PREFIX + "REF_PRE_MID", TEST_PREFIX + "REF_POST_MID"},
+		)
+
+		# Case 2: without any prior closed shift -> uses shift_open (NOT today's midnight!)
+		with patch.object(inn_shift, "get_last_closed_shift", return_value=None):
+			ctx_first = inn_shift.get_shift_context(s_night)
+		self.assertEqual(get_datetime(ctx_first["last_shift_time"]), shift_open)
+		payments_first = inn_shift.get_consolidated_payments(s_night, ctx_first["last_shift_time"], PAYMENT_TYPES)
+		self.assertEqual(
+			self._test_names(payments_first),
+			{TEST_PREFIX + "PAY_PRE_MID", TEST_PREFIX + "PAY_POST_MID"},
+		)
+
+	def test_multiday_long_open_shift_preserves_all_days_since_opening(self):
+		"""A shift left open across multiple days retains transactions across all open days."""
+		now_anchor = get_datetime(today()) + timedelta(hours=10)
+		shift_open = now_anchor - timedelta(days=3)
+		before_open_ts = shift_open - timedelta(hours=6)
+		day1_ts = shift_open + timedelta(hours=2)
+		day2_ts = shift_open + timedelta(days=1, hours=5)
+		day3_ts = shift_open + timedelta(days=2, hours=14)
+
+		s_long = TEST_PREFIX + "LONG_OPEN"
+		self._insert_shift(s_long, status="Open", time_in=shift_open, time_out=None, creation=shift_open)
+
+		rsv = TEST_PREFIX + "RSV_LONG"
+		gf = TEST_PREFIX + "FG_LONG"
+		self._insert_reservation(rsv, status="In House")
+		self._insert_folio(gf, folio_type="Guest", status="Open", reservation_id=rsv)
+		self._insert_trx(TEST_PREFIX + "PAY_D0", gf, "Payment", 10000, before_open_ts)
+		self._insert_trx(TEST_PREFIX + "PAY_D1", gf, "Payment", 20000, day1_ts)
+		self._insert_trx(TEST_PREFIX + "PAY_D2", gf, "Payment", 30000, day2_ts)
+		self._insert_trx(TEST_PREFIX + "PAY_D3", gf, "Payment", 40000, day3_ts)
+		frappe.db.commit()
+
+		with patch.object(inn_shift, "get_last_closed_shift", return_value=None):
+			ctx = inn_shift.get_shift_context(s_long)
+		self.assertEqual(get_datetime(ctx["last_shift_time"]), shift_open)
+
+		payments = inn_shift.get_consolidated_payments(s_long, ctx["last_shift_time"], PAYMENT_TYPES)
+		self.assertEqual(
+			self._test_names(payments),
+			{TEST_PREFIX + "PAY_D1", TEST_PREFIX + "PAY_D2", TEST_PREFIX + "PAY_D3"},
+		)

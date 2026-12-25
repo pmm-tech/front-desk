@@ -21,12 +21,25 @@ def is_there_open_shift():
 	else:
 		return 2
 
-def get_last_closed_shift():
-	d = frappe.get_all('Inn Shift', filters={'status': 'Closed'}, order_by='creation desc', limit_page_length=1)
-	if d:
-		return frappe.get_doc('Inn Shift', d[0].name)
-	else:
-		return None
+def get_last_closed_shift(before_shift_id=None):
+	filters = {'status': 'Closed'}
+	normalized_shift_id = _normalize_shift_id(before_shift_id)
+	if normalized_shift_id:
+		shift_creation = frappe.db.get_value('Inn Shift', normalized_shift_id, 'creation')
+		if shift_creation:
+			filters['name'] = ['!=', normalized_shift_id]
+			filters['creation'] = ['<', shift_creation]
+
+	rows = frappe.get_all(
+		'Inn Shift',
+		filters=filters,
+		fields=['name', 'time_in', 'time_out', 'creation'],
+		order_by='creation desc',
+		limit_page_length=1,
+	)
+	if rows:
+		return rows[0]
+	return None
 
 @frappe.whitelist()
 def populate_cr_payment(shift_id=None):
@@ -99,11 +112,13 @@ def get_shift_context(shift_id=None):
 
 	Always returns a non-null ``last_shift_time`` so callers never execute an
 	open-ended full-history scan, including on the new-shift path where Desk JS
-	passes ``shift_id=None``.
+	passes ``shift_id=None``. When viewing an existing shift, only considers
+	closed shifts created before that shift so a reopened older shift never
+	inherits a newer shift's ``time_out``.
 	"""
-	last_shift = get_last_closed_shift()
-	if last_shift and last_shift.time_out:
-		return {'is_first_shift': False, 'last_shift_time': last_shift.time_out}
+	last_shift = get_last_closed_shift(before_shift_id=shift_id)
+	if last_shift and last_shift.get('time_out'):
+		return {'is_first_shift': False, 'last_shift_time': last_shift.get('time_out')}
 
 	return {
 		'is_first_shift': True,
