@@ -3,7 +3,11 @@ from setuptools import setup, find_packages
 import re, ast
 
 with open('requirements.txt') as f:
-	install_requires = f.read().strip().split('\n')
+	install_requires = [
+		line.strip()
+		for line in f
+		if line.strip() and not line.strip().startswith('#')
+	]
 
 # get version from __version__ variable in inn/__init__.py
 _version_re = re.compile(r'__version__\s+=\s+(.*)')
