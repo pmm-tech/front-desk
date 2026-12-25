@@ -10,6 +10,7 @@ row/column shaping and are safe to run anywhere.
 
 from __future__ import unicode_literals
 
+import logging
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -570,7 +571,7 @@ class TestOccupancyDeduplication(unittest.TestCase):
         mock_msgprint.assert_not_called()
 
     def test_execute_surfaces_collisions_in_date_view_only(self):
-        """execute() calls declare_occupancy_collisions for Date view, not Date + Channel."""
+        """execute() calls declare_occupancy_collisions and returns report message in Date view only."""
         sample_collision = {
             "business_date": frappe.utils.getdate("2026-10-31"),
             "kind": recap.COLLISION_DOUBLE_BOOKING,
@@ -585,12 +586,14 @@ class TestOccupancyDeduplication(unittest.TestCase):
                 collisions.append(sample_collision)
             return ({d: recap.empty_occupancy() for d in dates}, {d: recap.empty_arrivals() for d in dates})
 
+        def fake_occ_arrivals_clean(dates, collisions=None):
+            return ({d: recap.empty_occupancy() for d in dates}, {d: recap.empty_arrivals() for d in dates})
+
         common_patches = (
             patch.object(recap, "get_used_modes", return_value=[]),
             patch.object(recap, "get_settings_context", return_value={}),
             patch.object(recap, "get_line_map", return_value={}),
             patch.object(recap, "get_tax_service_types", return_value=set()),
-            patch.object(recap, "get_occupancy_and_arrivals", side_effect=fake_occ_arrivals),
             patch.object(recap, "get_money_buckets", return_value=({}, [])),
             patch.object(
                 recap,
@@ -600,12 +603,101 @@ class TestOccupancyDeduplication(unittest.TestCase):
         )
 
         with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
-             common_patches[4], common_patches[5], common_patches[6], \
+             common_patches[4], common_patches[5], \
+             patch.object(recap, "get_occupancy_and_arrivals", side_effect=fake_occ_arrivals), \
              patch.object(recap, "declare_occupancy_collisions") as mock_declare:
-            recap.execute({"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE})
+            _cols, _data, msg, _chart, _summary = recap.execute(
+                {"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE}
+            )
             mock_declare.assert_called_once_with([sample_collision])
+            self.assertIsNotNone(msg)
+            self.assertIn("Potential double-booking warning", msg)
+            self.assertIn("R-101", msg)
+            self.assertIn("RSV-002", msg)
 
             mock_declare.reset_mock()
-            recap.execute({"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE_CHANNEL})
+            _cols, _data, ch_msg, _chart, _summary = recap.execute(
+                {"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE_CHANNEL}
+            )
             mock_declare.assert_not_called()
+            self.assertIsNone(ch_msg)
+
+        with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+             common_patches[4], common_patches[5], \
+             patch.object(recap, "get_occupancy_and_arrivals", side_effect=fake_occ_arrivals_clean), \
+             patch.object(recap, "declare_occupancy_collisions") as mock_declare:
+            _cols, _data, clean_msg, _chart, _summary = recap.execute(
+                {"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE}
+            )
+            mock_declare.assert_called_once_with([])
+            self.assertIsNone(clean_msg)
+
+    def test_real_logger_emits_warning_under_production_default_error_level(self):
+        """Production default logger level (ERROR) must not silently drop collision warnings."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = [
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-PROD-101",
+                "reference_name": "RSV-PROD-1",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-PROD-101",
+                "reference_name": "RSV-PROD-2",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Finished",
+            },
+        ]
+
+        logger = frappe.logger("inn")
+        orig_level = logger.level
+        records = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record):
+                records.append(self.format(record))
+
+        mem_handler = _ListHandler()
+        try:
+            logger.setLevel(logging.ERROR)
+            self.assertEqual(logger.getEffectiveLevel(), logging.ERROR)
+            logger.addHandler(mem_handler)
+            recap.calculate_room_occupancy_counts(dates, 10, bookings)
+
+            self.assertLessEqual(logger.getEffectiveLevel(), logging.WARNING)
+            self.assertEqual(len(records), 1)
+            self.assertIn("R-PROD-101", records[0])
+            self.assertIn("RSV-PROD-1", records[0])
+            self.assertIn("RSV-PROD-2", records[0])
+        finally:
+            logger.removeHandler(mem_handler)
+            logger.setLevel(orig_level)
+
+    def test_collision_warning_escapes_html_in_msgprint_and_report_message(self):
+        """Room/reservation names with HTML characters are escaped in msgprint and report message."""
+        collisions = [
+            {
+                "business_date": frappe.utils.getdate("2026-10-31"),
+                "kind": recap.COLLISION_DOUBLE_BOOKING,
+                "room_id": "R-<101>&",
+                "reference_name": "<script>x</script>",
+                "kept_room_id": "R-<101>&",
+                "kept_reference_name": "RSV-001",
+            }
+        ]
+        report_msg = recap.format_collision_report_message(collisions)
+        self.assertNotIn("<script>", report_msg)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", report_msg)
+        self.assertIn("R-&lt;101&gt;&amp;", report_msg)
+
+        with patch.object(frappe, "msgprint") as mock_msgprint:
+            recap.declare_occupancy_collisions(collisions)
+        msg_html = mock_msgprint.call_args[1]["msg"]
+        self.assertNotIn("<script>", msg_html)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", msg_html)
 

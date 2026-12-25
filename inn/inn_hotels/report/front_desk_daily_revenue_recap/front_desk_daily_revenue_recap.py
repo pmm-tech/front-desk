@@ -30,9 +30,11 @@ Column groups
                      are omitted rather than shown empty.
 """
 
+import logging
+
 import frappe
 from frappe import _
-from frappe.utils import add_days, date_diff, flt, getdate, today
+from frappe.utils import add_days, date_diff, escape_html, flt, getdate, today
 
 from inn.helper.revenue_lines import (
     LINE_BANQUET,
@@ -126,8 +128,10 @@ def execute(filters=None):
     ar_by_date = ar["by_date"]
 
     declare_unmapped(unmapped)
+    report_message = None
     if group_by == GROUP_BY_DATE:
         declare_occupancy_collisions(collisions)
+        report_message = format_collision_report_message(collisions)
 
     data = []
     totals = new_totals()
@@ -173,7 +177,7 @@ def execute(filters=None):
         build_report_summary(totals, occupancy) if group_by == GROUP_BY_DATE else None
     )
 
-    return get_columns(group_by, modes), data, None, None, report_summary
+    return get_columns(group_by, modes), data, report_message, None, report_summary
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +403,12 @@ def log_occupancy_collisions(collisions):
     if not collisions:
         return
     summary, _has_double_booking = _summarize_collisions(collisions)
-    frappe.logger("inn").warning(
+    logger = frappe.logger("inn")
+    # Frappe initializes app loggers at ERROR outside dev_server; ensure
+    # the dedicated inn logger does not silently drop collision warnings.
+    if isinstance(logger, logging.Logger) and logger.getEffectiveLevel() > logging.WARNING:
+        logger.setLevel(logging.WARNING)
+    logger.warning(
         "%s: %s",
         REPORT_NAME,
         summary,
@@ -754,12 +763,28 @@ def declare_unmapped(unmapped):
         )
 
 
+def format_collision_report_message(collisions):
+    """Return an HTML-escaped report banner string when collisions were suppressed."""
+    if not collisions:
+        return None
+    summary, has_double_booking = _summarize_collisions(collisions)
+    colour = "#c53030" if has_double_booking else "#b7791f"
+    prefix = (
+        _("Potential double-booking warning")
+        if has_double_booking
+        else _("Room-night deduplication notice")
+    )
+    return '<div style="color:{0};font-weight:500;">{1}: {2}</div>'.format(
+        colour, escape_html(prefix), escape_html(summary)
+    )
+
+
 def declare_occupancy_collisions(collisions):
     if not collisions:
         return
     summary, has_double_booking = _summarize_collisions(collisions)
     frappe.msgprint(
-        msg=_("Room-night deduplication warning: {0}").format(summary),
+        msg=_("Room-night deduplication warning: {0}").format(escape_html(summary)),
         title=_("Overlapping room bookings deduplicated"),
         indicator="red" if has_double_booking else "orange",
     )
