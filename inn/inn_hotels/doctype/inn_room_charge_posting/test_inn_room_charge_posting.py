@@ -62,10 +62,12 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self._created_folios = []
 		self._created_rcps = []
 		self._created_audit_logs = []
+		self._created_users = []
 		self._clean()
 		self._seed()
 
 	def tearDown(self):
+		frappe.set_user("Administrator")
 		self._clean()
 		self._restore_trx_types(self._saved_trx_types)
 		self._restore_settings(self._saved_settings)
@@ -185,6 +187,11 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			frappe.db.sql("delete from `tabInn Reservation` where name = %s", rsv_id)
 		for log_id in list(self._created_audit_logs):
 			frappe.db.sql("delete from `tabInn Audit Log` where name = %s", log_id)
+		for user_id in list(self._created_users):
+			frappe.db.sql("delete from `tabHas Role` where parent = %s", user_id)
+			frappe.db.sql("delete from `tabUser Permission` where user = %s", user_id)
+			frappe.db.sql("delete from `tabUser` where name = %s", user_id)
+		self._created_users = []
 
 		frappe.db.sql("delete from `tabInn Folio` where customer_id = %s", self.CUSTOMER)
 		frappe.db.sql("delete from `tabInn Reservation` where customer_id = %s", self.CUSTOMER)
@@ -435,6 +442,27 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			fields=["name", "transaction_type", "amount", "credit_account", "actual_room_rate", "ftb_id"],
 			order_by="creation asc, idx asc",
 		)
+
+	def _make_user(self, email, roles):
+		if frappe.db.exists("User", email):
+			frappe.db.sql("delete from `tabHas Role` where parent = %s", email)
+			frappe.db.sql("delete from `tabUser Permission` where user = %s", email)
+			frappe.db.sql("delete from `tabUser` where name = %s", email)
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": email,
+				"first_name": email.split("@")[0],
+				"enabled": 1,
+				"user_type": "System User",
+				"roles": [{"role": role} for role in roles],
+			}
+		)
+		user.flags.ignore_permissions = True
+		user.insert(ignore_permissions=True)
+		frappe.db.commit()
+		self._created_users.append(user.name)
+		return user.name
 
 	# ------------------------------------------------------------------ tests
 	def test_normal_21_percent_post_all_and_individual_match_and_snapshot(self):
@@ -1096,6 +1124,152 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(len(rcp2.already_posted), 1)
 		self.assertEqual(rcp2.already_posted[0].folio_transaction_id, new_rc.name)
 		self.assertEqual(rcp2.already_posted_total, 450000.0)
+
+	def test_posting_endpoints_require_create_permission_for_read_only_roles(self):
+		"""Read-only roles are denied explicitly by both posting/retry endpoints."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		batch_payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		individual_payload = json.dumps([rcp.tobe_posted[0].name])
+
+		for index, role in enumerate(("Accounts Manager", "Hotel Reservation User")):
+			user = self._make_user(
+				"_t163p-readonly-{0}@example.com".format(index), [role]
+			)
+			try:
+				frappe.set_user(user)
+				with self.assertRaises(frappe.PermissionError):
+					post_room_charges(rcp.name, batch_payload)
+				with self.assertRaises(frappe.PermissionError):
+					post_individual_room_charges(rcp.name, individual_payload)
+			finally:
+				frappe.set_user("Administrator")
+
+			self.assertEqual(self._folio_trxs(folio.name), [])
+			self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), 0)
+			rcp.reload()
+			self.assertEqual(len(rcp.tobe_posted), 1)
+			self.assertEqual(len(rcp.already_posted), 0)
+
+	def test_posting_endpoints_allow_roles_that_can_create_posting(self):
+		"""A user with the posting create role (plus bundle perms) can post."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		user = self._make_user(
+			"_t163p-posting-role@example.com", ["Hotel Manager", "Hotel Reservation User"]
+		)
+		try:
+			frappe.set_user(user)
+			result = post_room_charges(rcp.name, payload)
+		finally:
+			frappe.set_user("Administrator")
+
+		self.assertNotIn("<b>Skipped</b>", result)
+		trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(trxs), 3)
+		self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+		rcp.reload()
+		self.assertEqual(len(rcp.tobe_posted), 0)
+		self.assertEqual(len(rcp.already_posted), 1)
+
+	def test_posting_batch_locks_posting_row_with_for_update(self):
+		"""The batch poster locks the posting row and reads current child state."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		queries = []
+		original_sql = frappe.db.sql
+
+		def recording_sql(query, *args, **kwargs):
+			queries.append(str(query))
+			return original_sql(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", side_effect=recording_sql):
+			post_room_charges(rcp.name, payload)
+
+		lock_queries = [
+			q
+			for q in queries
+			if "tabinn room charge posting" in q.lower() and "for update" in q.lower()
+		]
+		self.assertTrue(lock_queries, msg="posting batch must lock the posting row FOR UPDATE")
+
+	def test_legacy_blank_folio_transaction_snapshot_preserved_and_blocks_duplicate(self):
+		"""A legacy snapshot with blank folio_transaction_id is kept and blocks duplicates."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		post_room_charges(rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str))
+		rcp.reload()
+		legacy_snapshot = rcp.already_posted[0]
+		frappe.db.set_value("Inn Room Charge Posted", legacy_snapshot.name, "folio_transaction_id", None)
+
+		# Posting a different row on the same posting must prune only stale rows,
+		# preserving the blank-link legacy snapshot and its total.
+		rsv2, folio2 = self._make_stay(self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2)
+		rsv2.reload()
+		rcp.reload()
+		rcp.append(
+			"tobe_posted",
+			{
+				"reservation_id": rsv2.name,
+				"folio_id": folio2.name,
+				"room_id": rsv2.actual_room_id,
+				"customer_id": rsv2.customer_id,
+				"room_rate_id": rsv2.room_rate,
+				"actual_room_rate": rsv2.actual_room_rate,
+			},
+		)
+		rcp.save(ignore_permissions=True)
+		result = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		self.assertNotIn("<b>Skipped</b>", result)
+
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 2)
+		preserved = [
+			row for row in rcp.already_posted if row.reservation_id == rsv.name
+		][0]
+		self.assertFalse(preserved.folio_transaction_id)
+		self.assertEqual(rcp.already_posted_total, 900000.0)
+		self.assertEqual(sum(t.amount for t in self._folio_trxs(folio2.name)), 450000.0)
+
+		# Same key as the blank-link legacy snapshot must still be treated as posted.
+		rsv.reload()
+		rcp.reload()
+		rcp.append(
+			"tobe_posted",
+			{
+				"reservation_id": rsv.name,
+				"folio_id": folio.name,
+				"room_id": rsv.actual_room_id,
+				"customer_id": rsv.customer_id,
+				"room_rate_id": rsv.room_rate,
+				"actual_room_rate": rsv.actual_room_rate,
+			},
+		)
+		rcp.save(ignore_permissions=True)
+		duplicate = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		self.assertIn("<b>Skipped</b>", duplicate)
+		self.assertIn("already posted", duplicate)
+		self.assertEqual(len(self._folio_trxs(folio.name)), 3)
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 2)
+		self.assertEqual(len(rcp.tobe_posted), 1)
+		self.assertEqual(rcp.already_posted_total, 900000.0)
+
+		# A fresh posting on the same audit date also sees the legacy blank-link snapshot.
+		rcp_fresh = self._make_rcp([(rsv, folio)])
+		fresh_result = post_room_charges(
+			rcp_fresh.name,
+			json.dumps([row.as_dict() for row in rcp_fresh.tobe_posted], default=str),
+		)
+		self.assertIn("<b>Skipped</b>", fresh_result)
+		self.assertIn("already posted", fresh_result)
+		self.assertEqual(len(self._folio_trxs(folio.name)), 3)
 
 	def _expected_master_posting_rows(self, gross, breakdown, tax_accounts, tax_breakdowns):
 		"""Reference oracle for what untouched master v1.2.6 posting rows should be."""

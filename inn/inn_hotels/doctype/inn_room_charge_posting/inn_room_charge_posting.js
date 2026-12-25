@@ -30,6 +30,12 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 			frm.set_df_property('sb2', 'hidden', 1);
 		}
 		else {
+			const can_post = frappe.model.can_create('Inn Room Charge Posting');
+			if (!can_post) {
+				frm.set_df_property('populate', 'hidden', 1);
+				frm.set_df_property('post_individual_button', 'hidden', 1);
+				frm.set_df_property('post_all_button', 'hidden', 1);
+			}
 			if (frm.doc.status === 'Open') {
 				if (frm.doc.tobe_posted.length === 0) {
 					frm.set_intro(__("There are no more Room Charge to be Posted."));
@@ -40,21 +46,23 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 				else {
 					frm.set_df_property('sb2', 'hidden', 0);
 				}
-				frm.add_custom_button(__('Close'), function () {
-					if (frm.doc.tobe_posted.length > 0) {
-						frappe.confirm(
-							__("There are still Room Charges in To Be Posted (including any skipped rows). They are logged in Error Log and can be corrected and re-posted later from this Closed posting using the Post Pending Rows button. Close this Room Charge Posting anyway so night audit can continue?"),
-							function () {
-								frm.set_value('status', 'Closed');
-								frm.save();
-							}
-						);
-					}
-					else {
-						frm.set_value('status', 'Closed');
-						frm.save();
-					}
-				});
+				if (can_post) {
+					frm.add_custom_button(__('Close'), function () {
+						if (frm.doc.tobe_posted.length > 0) {
+							frappe.confirm(
+								__("There are still Room Charges in To Be Posted (including any skipped rows). They are logged in Error Log and can be corrected and re-posted later from this Closed posting using the Post Pending Rows button. Close this Room Charge Posting anyway so night audit can continue?"),
+								function () {
+									frm.set_value('status', 'Closed');
+									frm.save();
+								}
+							);
+						}
+						else {
+							frm.set_value('status', 'Closed');
+							frm.save();
+						}
+					});
+				}
 			}
 			else {
 				frm.disable_save();
@@ -62,20 +70,22 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 				frm.set_df_property('sb2', 'hidden', 1);
 				if (frm.doc.tobe_posted && frm.doc.tobe_posted.length > 0) {
 					frm.set_intro(__("This Room Charge Posting is Closed but still has {0} pending row(s). Correct the reservation/rate configuration and click Post Pending Rows to post them for audit date {1}; pending rows are retained and never discarded.", [frm.doc.tobe_posted.length, frappe.datetime.str_to_user(frm.doc.audit_date)]));
-					frm.add_custom_button(__('Post Pending Rows'), function () {
-						frappe.confirm(__("Post all pending Room Charges from this Closed posting for audit date {0}?", [frappe.datetime.str_to_user(frm.doc.audit_date)]), function () {
-							frappe.call({
-								method: 'inn.inn_hotels.doctype.inn_room_charge_posting.inn_room_charge_posting.post_room_charges',
-								args: {
-									parent_id: frm.doc.name,
-									tobe_posted_list: frm.doc.tobe_posted,
-								},
-								callback: (r) => {
-									show_posting_result(frm, r.message);
-								}
+					if (can_post) {
+						frm.add_custom_button(__('Post Pending Rows'), function () {
+							frappe.confirm(__("Post all pending Room Charges from this Closed posting for audit date {0}?", [frappe.datetime.str_to_user(frm.doc.audit_date)]), function () {
+								frappe.call({
+									method: 'inn.inn_hotels.doctype.inn_room_charge_posting.inn_room_charge_posting.post_room_charges',
+									args: {
+										parent_id: frm.doc.name,
+										tobe_posted_list: frm.doc.tobe_posted,
+									},
+									callback: (r) => {
+										show_posting_result(frm, r.message);
+									}
+								});
 							});
 						});
-					});
+					}
 				}
 			}
 		}

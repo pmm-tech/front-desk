@@ -447,26 +447,31 @@ def _resolve_audit_date(room_charge_posting_doc):
 
 
 def _is_snapshot_active(row, charge_type='Room Charge'):
-	"""Return True only when the snapshot still points to a live folio transaction.
+	"""Return True when the snapshot is live or is an unlinked legacy snapshot.
 
 	A snapshot whose folio transaction was voided (``is_void = 1``), deleted
 	(orphaned snapshot), cancelled with its folio (``status = Cancel``), or
-	replaced by another charge type must not block a corrected re-post.
+	replaced by another charge type is stale. A legacy snapshot with a blank
+	``folio_transaction_id`` cannot be verified, so treat it conservatively as
+	active: never prune historical rows or allow a duplicate posting for its key.
 	"""
 	trx_id = row.get('folio_transaction_id') if isinstance(row, dict) else getattr(row, 'folio_transaction_id', None)
+	trx_id = str(trx_id).strip() if trx_id else ''
 	if not trx_id:
-		return False
+		# Legacy snapshot with no stored link; preserve it and block duplicates.
+		return True
 	trx = frappe.db.get_value(
 		'Inn Folio Transaction',
 		trx_id,
 		['name', 'transaction_type', 'is_void', 'parent'],
 		as_dict=True,
+		for_update=True,
 	)
 	if not trx or trx.is_void:
 		return False
 	if (trx.transaction_type or '') != charge_type:
 		return False
-	folio_status = frappe.db.get_value('Inn Folio', trx.parent, 'status')
+	folio_status = frappe.db.get_value('Inn Folio', trx.parent, 'status', for_update=True)
 	if folio_status == 'Cancel':
 		return False
 	return True
@@ -497,16 +502,23 @@ def _is_room_charge_already_posted(
 		"""select p.name
 		   from `tabInn Room Charge Posted` p
 		   inner join `tabInn Room Charge Posting` rcp on rcp.name = p.parent
-		   inner join `tabInn Folio Transaction` ft on ft.name = p.folio_transaction_id
+		   left join `tabInn Folio Transaction` ft on ft.name = p.folio_transaction_id
 		   left join `tabInn Folio` f on f.name = ft.parent
 		   where p.parenttype = 'Inn Room Charge Posting'
 		     and rcp.audit_date = %s
 		     and p.reservation_id = %s
 		     and p.room_id = %s
-		     and ft.transaction_type = %s
-		     and coalesce(ft.is_void, 0) = 0
-		     and coalesce(f.status, 'Open') != 'Cancel'
-		   limit 1""",
+		     and (
+		       trim(coalesce(p.folio_transaction_id, '')) = ''
+		       or (
+		         ft.name is not null
+		         and ft.transaction_type = %s
+		         and coalesce(ft.is_void, 0) = 0
+		         and coalesce(f.status, 'Open') != 'Cancel'
+		       )
+		     )
+		   limit 1
+		   for update""",
 		(audit_date, reservation_id, room_id, charge_type),
 		as_dict=True,
 	)
@@ -554,6 +566,37 @@ def _log_posting_skipped(context, parent_id, audit_date, exc):
 	frappe.log_error(title=title, message=detail, **log_kwargs)
 
 
+def _require_posting_permission():
+	"""Require the same permission that allows creating a Room Charge Posting today.
+
+	Only users who can create an Inn Room Charge Posting (currently System Manager
+	and Hotel Manager) may invoke the posting/retry endpoints. Read-only viewers
+	(Accounts Manager, Hotel Reservation User) are denied explicitly before any
+	child transaction or save is attempted.
+	"""
+	if not frappe.has_permission('Inn Room Charge Posting', 'create'):
+		frappe.throw(
+			frappe._('You do not have permission to post Room Charges.'),
+			frappe.PermissionError,
+		)
+
+
+def _lock_posting_row(parent_id):
+	"""Acquire a SELECT ... FOR UPDATE row lock on the posting before reading it."""
+	locked = frappe.db.sql(
+		"""select name from `tabInn Room Charge Posting`
+		   where name = %s
+		   for update""",
+		(parent_id,),
+		as_dict=True,
+	)
+	if not locked:
+		frappe.throw(
+			frappe._('Inn Room Charge Posting {0} not found.').format(parent_id),
+			frappe.DoesNotExistError,
+		)
+
+
 def _run_posting_batch(parent_id, raw_items, individual=False):
 	"""Post pending rows for an Open or Closed posting.
 
@@ -562,7 +605,10 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 	Rows" action on Closed documents to retry after correction.
 	"""
 	posting_settings = _load_posting_settings()
-	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
+	_lock_posting_row(parent_id)
+	# Lock and load the posting + child rows with a current read (SELECT ... FOR UPDATE)
+	# so two simultaneous retry submits serialize and the second sees the first's state.
+	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id, for_update=True)
 	# Drop stale voided/orphaned snapshots from this document before posting so
 	# they neither block a corrected re-post nor distort already_posted_total.
 	room_charge_posting_doc.already_posted = [
@@ -664,6 +710,7 @@ def _run_posting_batch(parent_id, raw_items, individual=False):
 
 @frappe.whitelist()
 def post_individual_room_charges(parent_id, tobe_posted_list):
+	_require_posting_permission()
 	return _run_posting_batch(
 		parent_id, _parse_tobe_posted_list(tobe_posted_list), individual=True
 	)
@@ -671,6 +718,7 @@ def post_individual_room_charges(parent_id, tobe_posted_list):
 
 @frappe.whitelist()
 def post_room_charges(parent_id, tobe_posted_list):
+	_require_posting_permission()
 	return _run_posting_batch(
 		parent_id, _parse_tobe_posted_list(tobe_posted_list), individual=False
 	)
@@ -678,7 +726,7 @@ def post_room_charges(parent_id, tobe_posted_list):
 
 def calculate_already_posted_total(room_charge_posting_id):
 	total = 0.0
-	doc = frappe.get_doc('Inn Room Charge Posting', room_charge_posting_id)
+	doc = frappe.get_doc('Inn Room Charge Posting', room_charge_posting_id, for_update=True)
 	posted = doc.get('already_posted')
 	if len(posted) > 0:
 		for item in posted:
