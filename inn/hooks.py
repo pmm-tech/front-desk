@@ -164,3 +164,7 @@ jinja = {
 
 
 required_apps = ["erpnext"]
+
+default_log_clearing_doctypes = {
+	"Deleted Document": 180,
+}

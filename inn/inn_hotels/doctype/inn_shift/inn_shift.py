@@ -7,7 +7,7 @@ from __future__ import unicode_literals
 from datetime import datetime, timedelta
 
 import frappe
-from frappe.utils import now
+from frappe.utils import get_datetime, now, today
 from frappe.model.document import Document
 
 class InnShift(Document):
@@ -21,15 +21,28 @@ def is_there_open_shift():
 	else:
 		return 2
 
-def get_last_closed_shift():
-	d = frappe.get_all('Inn Shift', filters={'status': 'Closed'}, order_by='creation desc', limit_page_length=1)
-	if d:
-		return frappe.get_doc('Inn Shift', d[0].name)
-	else:
-		return None
+def get_last_closed_shift(before_shift_id=None):
+	filters = {'status': 'Closed'}
+	normalized_shift_id = _normalize_shift_id(before_shift_id)
+	if normalized_shift_id:
+		shift_creation = frappe.db.get_value('Inn Shift', normalized_shift_id, 'creation')
+		if shift_creation:
+			filters['name'] = ['!=', normalized_shift_id]
+			filters['creation'] = ['<', shift_creation]
+
+	rows = frappe.get_all(
+		'Inn Shift',
+		filters=filters,
+		fields=['name', 'time_in', 'time_out', 'creation'],
+		order_by='creation desc',
+		limit_page_length=1,
+	)
+	if rows:
+		return rows[0]
+	return None
 
 @frappe.whitelist()
-def populate_cr_payment(shift_id):
+def populate_cr_payment(shift_id=None):
 	"""
 	Optimized method that consolidates database queries to eliminate N+1 problem.
 	Retrieves all payment transactions in a single query instead of multiple loops.
@@ -61,25 +74,70 @@ def populate_cr_payment(shift_id):
 	return transaction_list, returned_cr_payment_detail_list
 
 
-def get_shift_context(shift_id):
+def _normalize_shift_id(shift_id):
+	if not shift_id or str(shift_id).strip().lower() in ("null", "none"):
+		return None
+	return shift_id
+
+
+def resolve_shift_window_start(shift_id=None, last_shift_time=None):
 	"""
-	Determine shift context and timing for payment retrieval
+	Return a mandatory lower-bound timestamp for shift payment/refund queries.
+
+	Prefers an explicit ``last_shift_time`` (from the last closed shift's
+	``time_out``). When unavailable, falls back to the shift's opening time
+	(``time_in`` / ``creation``) and finally the start of the current day so
+	the query is never unbounded.
 	"""
-	if not shift_id:
-		return {'is_first_shift': True, 'last_shift_time': None}
-	
-	last_shift = get_last_closed_shift()
-	if last_shift is None:
-		return {'is_first_shift': True, 'last_shift_time': None}
-	
-	return {'is_first_shift': False, 'last_shift_time': last_shift.time_out}
+	if last_shift_time:
+		return last_shift_time
+
+	normalized_shift_id = _normalize_shift_id(shift_id)
+	if normalized_shift_id:
+		shift_times = frappe.db.get_value(
+			"Inn Shift", normalized_shift_id, ["time_in", "creation"], as_dict=True
+		)
+		if shift_times:
+			if shift_times.get("time_in"):
+				return shift_times["time_in"]
+			if shift_times.get("creation"):
+				return shift_times["creation"]
+
+	return get_datetime(today())
+
+
+def get_shift_context(shift_id=None):
+	"""
+	Determine shift context and lower-bound timestamp for payment/refund retrieval.
+
+	Always returns a non-null ``last_shift_time`` so callers never execute an
+	open-ended full-history scan, including on the new-shift path where Desk JS
+	passes ``shift_id=None``. When viewing an existing shift, only considers
+	closed shifts created before that shift so a reopened older shift never
+	inherits a newer shift's ``time_out``.
+	"""
+	last_shift = get_last_closed_shift(before_shift_id=shift_id)
+	if last_shift and last_shift.get('time_out'):
+		return {'is_first_shift': False, 'last_shift_time': last_shift.get('time_out')}
+
+	return {
+		'is_first_shift': True,
+		'last_shift_time': resolve_shift_window_start(shift_id),
+	}
 
 
 def get_consolidated_payments(shift_id, last_shift_time, payment_types):
 	"""
 	Single consolidated query to replace N+1 problem.
-	Retrieves all payment transactions for both guest and master/desk folios.
+	Retrieves all payment transactions for both guest and master/desk folios
+	within a mandatory lower-bounded time window.
 	"""
+	window_start = resolve_shift_window_start(shift_id, last_shift_time)
+	params = {
+		'payment_types': tuple(payment_types),
+		'last_shift_time': window_start,
+	}
+
 	# Base query for guest folio transactions
 	guest_query = """
 		SELECT 
@@ -100,6 +158,7 @@ def get_consolidated_payments(shift_id, last_shift_time, payment_types):
 		WHERE ft.transaction_type IN %(payment_types)s
 		  AND ft.is_void = 0
 		  AND r.status IN ('Reserved', 'In House', 'Finish', 'Cancel')
+		  AND ft.creation >= %(last_shift_time)s
 	"""
 	
 	# Base query for master/desk folio transactions
@@ -122,18 +181,8 @@ def get_consolidated_payments(shift_id, last_shift_time, payment_types):
 		  AND ft.is_void = 0
 		  AND f.type IN ('Master', 'Desk')
 		  AND f.status IN ('Open', 'Closed')
+		  AND ft.creation >= %(last_shift_time)s
 	"""
-	
-	# Add time filter if not first shift
-	time_filter = ""
-	params = {'payment_types': tuple(payment_types)}
-	
-	if last_shift_time:
-		time_filter = " AND ft.creation >= %(last_shift_time)s"
-		params['last_shift_time'] = last_shift_time
-	
-	guest_query += time_filter
-	master_desk_query += time_filter
 	
 	# Combine both queries with UNION
 	full_query = f"""
@@ -204,7 +253,7 @@ def aggregate_payment_details(cr_payment_detail_list, mode_of_payment):
 	return returned_payment_detail_list
 
 @frappe.whitelist()
-def populate_cr_refund(shift_id):
+def populate_cr_refund(shift_id=None):
 	"""
 	Optimized method that consolidates database queries to eliminate N+1 problem.
 	Retrieves all refund transactions in a single query instead of multiple loops.
@@ -236,8 +285,12 @@ def populate_cr_refund(shift_id):
 def get_consolidated_refunds(shift_id, last_shift_time):
 	"""
 	Single consolidated query to replace N+1 problem.
-	Retrieves all refund transactions for both guest and master/desk folios.
+	Retrieves all refund transactions for both guest and master/desk folios
+	within a mandatory lower-bounded time window.
 	"""
+	window_start = resolve_shift_window_start(shift_id, last_shift_time)
+	params = {'last_shift_time': window_start}
+
 	# Base query for guest folio refund transactions
 	guest_query = """
 		SELECT 
@@ -257,6 +310,7 @@ def get_consolidated_refunds(shift_id, last_shift_time):
 		WHERE ft.transaction_type = 'Refund'
 		  AND ft.is_void = 0
 		  AND r.status IN ('In House', 'Finish', 'Cancel')
+		  AND ft.creation >= %(last_shift_time)s
 	"""
 	
 	# Base query for master/desk folio refund transactions
@@ -278,18 +332,8 @@ def get_consolidated_refunds(shift_id, last_shift_time):
 		  AND ft.is_void = 0
 		  AND f.type IN ('Master', 'Desk')
 		  AND f.status IN ('Open', 'Closed')
+		  AND ft.creation >= %(last_shift_time)s
 	"""
-	
-	# Add time filter if not first shift
-	time_filter = ""
-	params = {}
-	
-	if last_shift_time:
-		time_filter = " AND ft.creation >= %(last_shift_time)s"
-		params['last_shift_time'] = last_shift_time
-	
-	guest_query += time_filter
-	master_desk_query += time_filter
 	
 	# Combine both queries with UNION
 	full_query = f"""

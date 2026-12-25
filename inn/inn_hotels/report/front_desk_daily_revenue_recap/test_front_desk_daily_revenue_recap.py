@@ -10,7 +10,9 @@ row/column shaping and are safe to run anywhere.
 
 from __future__ import unicode_literals
 
+import logging
 import unittest
+from unittest.mock import MagicMock, patch
 
 import frappe
 
@@ -344,4 +346,358 @@ class TestOccupancyDeduplication(unittest.TestCase):
         day_bucket = occupancy[dates[0]]
 
         self.assertEqual(day_bucket["rooms_out_of_order"], 1)
+
+    def test_clean_bookings_emit_no_collision_warning(self):
+        """Non-overlapping bookings must produce zero collisions and no warning log."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = [
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-101",
+                "reference_name": "RSV-001",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-102",
+                "reference_name": "RSV-002",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+        ]
+        collisions = []
+        mock_logger = MagicMock()
+
+        with patch.object(frappe, "logger", return_value=mock_logger):
+            occupancy = recap.calculate_room_occupancy_counts(
+                dates, 10, bookings, collisions=collisions
+            )
+
+        self.assertEqual(occupancy[dates[0]]["room_nights_sold"], 2)
+        self.assertEqual(collisions, [])
+        mock_logger.warning.assert_not_called()
+
+    def test_room_move_overlap_emits_duplicate_reservation_warning(self):
+        """Same-reservation room-move overlap logs a warning and shows an orange msgprint."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = [
+            {
+                "start": "2026-10-28",
+                "end": "2026-11-02",
+                "room_id": "R-1012",
+                "reference_name": "RSV-29690",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Finished",
+            },
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-02",
+                "room_id": "R-1014",
+                "reference_name": "RSV-29690",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+        ]
+        collisions = []
+        mock_logger = MagicMock()
+
+        with patch.object(frappe, "logger", return_value=mock_logger):
+            occupancy = recap.calculate_room_occupancy_counts(
+                dates, 120, bookings, collisions=collisions
+            )
+
+        self.assertEqual(occupancy[dates[0]]["room_nights_sold"], 1)
+        self.assertEqual(len(collisions), 1)
+        self.assertEqual(collisions[0]["kind"], recap.COLLISION_DUPLICATE_RESERVATION)
+        self.assertEqual(collisions[0]["reference_name"], "RSV-29690")
+        mock_logger.warning.assert_called_once()
+        warn_args = mock_logger.warning.call_args[0]
+        self.assertIn("same-reservation overlap", warn_args[2])
+        self.assertIn("RSV-29690", warn_args[2])
+
+        with patch.object(frappe, "msgprint") as mock_msgprint:
+            recap.declare_occupancy_collisions(collisions)
+        mock_msgprint.assert_called_once()
+        self.assertEqual(mock_msgprint.call_args[1]["indicator"], "orange")
+        self.assertIn("RSV-29690", mock_msgprint.call_args[1]["msg"])
+
+    def test_genuine_double_booking_emits_red_double_booking_warning(self):
+        """Two different reservations on the same physical room emit a red double-booking warning."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = [
+            {
+                "start": "2026-10-30",
+                "end": "2026-11-01",
+                "room_id": "R-1012",
+                "reference_name": "RSV-001",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Finished",
+            },
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-02",
+                "room_id": "R-1012",
+                "reference_name": "RSV-002",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+        ]
+        collisions = []
+        mock_logger = MagicMock()
+
+        with patch.object(frappe, "logger", return_value=mock_logger):
+            occupancy = recap.calculate_room_occupancy_counts(
+                dates, 120, bookings, collisions=collisions
+            )
+
+        self.assertEqual(occupancy[dates[0]]["room_nights_sold"], 1)
+        self.assertEqual(len(collisions), 1)
+        self.assertEqual(collisions[0]["kind"], recap.COLLISION_DOUBLE_BOOKING)
+        self.assertEqual(collisions[0]["room_id"], "R-1012")
+        self.assertEqual(
+            {collisions[0]["reference_name"], collisions[0]["kept_reference_name"]},
+            {"RSV-001", "RSV-002"},
+        )
+        mock_logger.warning.assert_called_once()
+        warn_summary = mock_logger.warning.call_args[0][2]
+        self.assertIn("potential double-booking", warn_summary)
+        self.assertIn("R-1012", warn_summary)
+        self.assertIn("RSV-001", warn_summary)
+        self.assertIn("RSV-002", warn_summary)
+
+        with patch.object(frappe, "msgprint") as mock_msgprint:
+            recap.declare_occupancy_collisions(collisions)
+        mock_msgprint.assert_called_once()
+        self.assertEqual(mock_msgprint.call_args[1]["indicator"], "red")
+        self.assertIn("potential double-booking", mock_msgprint.call_args[1]["msg"])
+
+    def test_duplicate_room_same_reservation_classified_distinctly(self):
+        """Two segments for the exact same room and reservation are duplicate_room, not double_booking."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = [
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-1012",
+                "reference_name": "RSV-001",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-1012",
+                "reference_name": "RSV-001",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Finished",
+            },
+        ]
+        collisions = []
+        mock_logger = MagicMock()
+
+        with patch.object(frappe, "logger", return_value=mock_logger):
+            recap.calculate_room_occupancy_counts(dates, 10, bookings, collisions=collisions)
+
+        self.assertEqual(len(collisions), 1)
+        self.assertEqual(collisions[0]["kind"], recap.COLLISION_DUPLICATE_ROOM)
+
+    def test_many_collisions_logged_once_with_truncation_and_double_booking_priority(self):
+        """A burst of >10 collisions logs one summary, truncates samples, and puts double-bookings first."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = []
+        # 12 same-reservation room-move overlaps
+        for i in range(12):
+            bookings.append(
+                {
+                    "start": "2026-10-31",
+                    "end": "2026-11-01",
+                    "room_id": "R-A{0:02d}".format(i),
+                    "reference_name": "RSV-MV-{0:02d}".format(i),
+                    "room_availability": recap.ROOM_SOLD,
+                    "status": "Stayed",
+                }
+            )
+            bookings.append(
+                {
+                    "start": "2026-10-31",
+                    "end": "2026-11-01",
+                    "room_id": "R-B{0:02d}".format(i),
+                    "reference_name": "RSV-MV-{0:02d}".format(i),
+                    "room_availability": recap.ROOM_SOLD,
+                    "status": "Finished",
+                }
+            )
+        # Plus 1 genuine double-booking at the end
+        bookings.extend(
+            [
+                {
+                    "start": "2026-10-31",
+                    "end": "2026-11-01",
+                    "room_id": "R-DBL",
+                    "reference_name": "RSV-X1",
+                    "room_availability": recap.ROOM_SOLD,
+                    "status": "Stayed",
+                },
+                {
+                    "start": "2026-10-31",
+                    "end": "2026-11-01",
+                    "room_id": "R-DBL",
+                    "reference_name": "RSV-X2",
+                    "room_availability": recap.ROOM_SOLD,
+                    "status": "Finished",
+                },
+            ]
+        )
+        collisions = []
+        mock_logger = MagicMock()
+
+        with patch.object(frappe, "logger", return_value=mock_logger):
+            recap.calculate_room_occupancy_counts(dates, 100, bookings, collisions=collisions)
+
+        self.assertEqual(len(collisions), 13)
+        mock_logger.warning.assert_called_once()
+        summary = mock_logger.warning.call_args[0][2]
+        self.assertIn("1 potential double-booking(s)", summary)
+        self.assertIn("12 same-reservation overlap(s)", summary)
+        self.assertIn("R-DBL", summary)
+        self.assertIn("... and 3 more", summary)
+
+    def test_declare_occupancy_collisions_noop_when_empty(self):
+        with patch.object(frappe, "msgprint") as mock_msgprint:
+            recap.declare_occupancy_collisions([])
+        mock_msgprint.assert_not_called()
+
+    def test_execute_surfaces_collisions_in_date_view_only(self):
+        """execute() calls declare_occupancy_collisions and returns report message in Date view only."""
+        sample_collision = {
+            "business_date": frappe.utils.getdate("2026-10-31"),
+            "kind": recap.COLLISION_DOUBLE_BOOKING,
+            "room_id": "R-101",
+            "reference_name": "RSV-002",
+            "kept_room_id": "R-101",
+            "kept_reference_name": "RSV-001",
+        }
+
+        def fake_occ_arrivals(dates, collisions=None):
+            if collisions is not None:
+                collisions.append(sample_collision)
+            return ({d: recap.empty_occupancy() for d in dates}, {d: recap.empty_arrivals() for d in dates})
+
+        def fake_occ_arrivals_clean(dates, collisions=None):
+            return ({d: recap.empty_occupancy() for d in dates}, {d: recap.empty_arrivals() for d in dates})
+
+        common_patches = (
+            patch.object(recap, "get_used_modes", return_value=[]),
+            patch.object(recap, "get_settings_context", return_value={}),
+            patch.object(recap, "get_line_map", return_value={}),
+            patch.object(recap, "get_tax_service_types", return_value=set()),
+            patch.object(recap, "get_money_buckets", return_value=({}, [])),
+            patch.object(
+                recap,
+                "get_ar_movement",
+                return_value={"opening": 0, "deposits_opening": 0, "by_date": {}},
+            ),
+        )
+
+        with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+             common_patches[4], common_patches[5], \
+             patch.object(recap, "get_occupancy_and_arrivals", side_effect=fake_occ_arrivals), \
+             patch.object(recap, "declare_occupancy_collisions") as mock_declare:
+            _cols, _data, msg, _chart, _summary = recap.execute(
+                {"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE}
+            )
+            mock_declare.assert_called_once_with([sample_collision])
+            self.assertIsNotNone(msg)
+            self.assertIn("Potential double-booking warning", msg)
+            self.assertIn("R-101", msg)
+            self.assertIn("RSV-002", msg)
+
+            mock_declare.reset_mock()
+            _cols, _data, ch_msg, _chart, _summary = recap.execute(
+                {"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE_CHANNEL}
+            )
+            mock_declare.assert_not_called()
+            self.assertIsNone(ch_msg)
+
+        with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+             common_patches[4], common_patches[5], \
+             patch.object(recap, "get_occupancy_and_arrivals", side_effect=fake_occ_arrivals_clean), \
+             patch.object(recap, "declare_occupancy_collisions") as mock_declare:
+            _cols, _data, clean_msg, _chart, _summary = recap.execute(
+                {"from_date": "2026-10-31", "to_date": "2026-10-31", "group_by": recap.GROUP_BY_DATE}
+            )
+            mock_declare.assert_called_once_with([])
+            self.assertIsNone(clean_msg)
+
+    def test_real_logger_emits_warning_under_production_default_error_level(self):
+        """Production default logger level (ERROR) must not silently drop collision warnings."""
+        dates = [frappe.utils.getdate("2026-10-31")]
+        bookings = [
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-PROD-101",
+                "reference_name": "RSV-PROD-1",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Stayed",
+            },
+            {
+                "start": "2026-10-31",
+                "end": "2026-11-01",
+                "room_id": "R-PROD-101",
+                "reference_name": "RSV-PROD-2",
+                "room_availability": recap.ROOM_SOLD,
+                "status": "Finished",
+            },
+        ]
+
+        logger = frappe.logger("inn")
+        orig_level = logger.level
+        records = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record):
+                records.append(self.format(record))
+
+        mem_handler = _ListHandler()
+        try:
+            logger.setLevel(logging.ERROR)
+            self.assertEqual(logger.getEffectiveLevel(), logging.ERROR)
+            logger.addHandler(mem_handler)
+            recap.calculate_room_occupancy_counts(dates, 10, bookings)
+
+            self.assertLessEqual(logger.getEffectiveLevel(), logging.WARNING)
+            self.assertEqual(len(records), 1)
+            self.assertIn("R-PROD-101", records[0])
+            self.assertIn("RSV-PROD-1", records[0])
+            self.assertIn("RSV-PROD-2", records[0])
+        finally:
+            logger.removeHandler(mem_handler)
+            logger.setLevel(orig_level)
+
+    def test_collision_warning_escapes_html_in_msgprint_and_report_message(self):
+        """Room/reservation names with HTML characters are escaped in msgprint and report message."""
+        collisions = [
+            {
+                "business_date": frappe.utils.getdate("2026-10-31"),
+                "kind": recap.COLLISION_DOUBLE_BOOKING,
+                "room_id": "R-<101>&",
+                "reference_name": "<script>x</script>",
+                "kept_room_id": "R-<101>&",
+                "kept_reference_name": "RSV-001",
+            }
+        ]
+        report_msg = recap.format_collision_report_message(collisions)
+        self.assertNotIn("<script>", report_msg)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", report_msg)
+        self.assertIn("R-&lt;101&gt;&amp;", report_msg)
+
+        with patch.object(frappe, "msgprint") as mock_msgprint:
+            recap.declare_occupancy_collisions(collisions)
+        msg_html = mock_msgprint.call_args[1]["msg"]
+        self.assertNotIn("<script>", msg_html)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", msg_html)
 
