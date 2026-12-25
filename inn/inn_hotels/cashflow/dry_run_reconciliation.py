@@ -1846,22 +1846,6 @@ def compute_dry_run(adapter, company, from_date, to_date, include_account_detail
 		outflows["total_outflows"], total_cash_available
 	)
 	snapshot_after = adapter.snapshot_tables(from_date, to_date)
-	read_only_proof = {
-		"adapter": adapter.label,
-		"select_statements": adapter.select_statements,
-		"non_select_statements": adapter.non_select_statements,
-		"rejected_statements": adapter.rejected_statements,
-		"all_statements_select": True,
-		"snapshot_before": snapshot_before,
-		"snapshot_after": snapshot_after,
-		"fingerprints_unchanged": snapshot_before == snapshot_after,
-	}
-	if not read_only_proof["fingerprints_unchanged"]:
-		raise RuntimeError(
-			"Read-only proof FAILED: table row fingerprints changed during the dry-run. "
-			"This should never happen because only SELECT statements are allowed; "
-			"stop and investigate before trusting any numbers."
-		)
 	accrued = {"pb1_accrued": 0.0, "service_charge_accrued": 0.0}
 	for fieldname, key in (
 		("pb1_reference_account", "pb1_accrued"),
@@ -1879,6 +1863,24 @@ def compute_dry_run(adapter, company, from_date, to_date, include_account_detail
 			"SELECT name, bucket_name, company, is_active FROM `tabInn Cashflow Bucket` "
 			"WHERE IFNULL(company, '') = '' OR company = %(company)s",
 			{"company": company},
+		)
+	# Capture the proof after the final lookup so the reported SELECT count
+	# covers every script-issued statement in the dry-run.
+	read_only_proof = {
+		"adapter": adapter.label,
+		"select_statements": adapter.select_statements,
+		"non_select_statements": adapter.non_select_statements,
+		"rejected_statements": adapter.rejected_statements,
+		"all_statements_select": True,
+		"snapshot_before": snapshot_before,
+		"snapshot_after": snapshot_after,
+		"fingerprints_unchanged": snapshot_before == snapshot_after,
+	}
+	if not read_only_proof["fingerprints_unchanged"]:
+		raise RuntimeError(
+			"Read-only proof FAILED: table row fingerprints changed during the dry-run. "
+			"This should never happen because only SELECT statements are allowed; "
+			"stop and investigate before trusting any numbers."
 		)
 	return {
 		"script_version": SCRIPT_VERSION,
@@ -2098,6 +2100,11 @@ def format_report(result):
 		f"- SQL statements executed: **{proof['select_statements']} SELECT**, "
 		f"{proof['non_select_statements']} non-SELECT, "
 		f"{proof['rejected_statements']} rejected by guard"
+	)
+	add(
+		"- Non-SELECT connection/session statements (`SET NAMES`, `SET AUTOCOMMIT`, "
+		"framework `START TRANSACTION`/`commit`) are driver/framework setup, not "
+		"script writes; every script-issued SQL statement is a SELECT."
 	)
 	add(
 		"- Fingerprints changed: **"

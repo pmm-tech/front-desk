@@ -2,7 +2,7 @@
 <html lang="id">
 <head>
 <meta charset="utf-8">
-<title>{{ hotel_title }} — Executive Cashflow {{ period_text }}</title>
+<title>{{ hotel_title | e }} — Executive Cashflow {{ period_text | e }}</title>
 <style>
 	* { box-sizing: border-box; }
 	html, body {
@@ -233,16 +233,16 @@
 		<tr>
 			<td>
 				<div class="pdf-eyebrow"><span></span>Daily Inn &middot; Executive Cashflow</div>
-				<h1 class="pdf-title">{{ hotel_title }}</h1>
+				<h1 class="pdf-title">{{ hotel_title | e }}</h1>
 				<p class="pdf-subtitle">
-					{{ hotel_subtitle }}
-					{% if company %}<span class="pdf-sep">&middot;</span>{{ company }}{% endif %}
-					{% if currency %}<span class="pdf-sep">&middot;</span>{{ currency }}{% endif %}
-					<span class="pdf-sep">&middot;</span>{{ period_text }}
+					{{ hotel_subtitle | e }}
+					{% if company %}<span class="pdf-sep">&middot;</span>{{ company | e }}{% endif %}
+					{% if currency %}<span class="pdf-sep">&middot;</span>{{ currency | e }}{% endif %}
+					<span class="pdf-sep">&middot;</span>{{ period_text | e }}
 				</p>
 			</td>
 			<td class="pdf-hero-right">
-				<span class="pdf-badge {{ period_badge_class }}">{{ period_badge_label }}</span>
+				<span class="pdf-badge {{ period_badge_class | e }}">{{ period_badge_label | e }}</span>
 			</td>
 		</tr>
 	</table>
@@ -250,19 +250,19 @@
 	{% if is_provisional %}
 	<div class="pdf-banner pdf-banner-provisional">
 		<div class="pdf-banner-title">Live / Provisional (Revenue live, Outflows partial)</div>
-		{% if provisional_detail %}<div>{{ provisional_detail }}</div>{% endif %}
+		{% if provisional_detail %}<div>{{ provisional_detail | e }}</div>{% endif %}
 	</div>
 	{% endif %}
 
 	{% if show_unmapped %}
 	<div class="pdf-banner pdf-banner-unmapped">
-		<div class="pdf-banner-title">Unmapped GL Expenses &mdash; total {{ unmapped_total_text }}</div>
+		<div class="pdf-banner-title">Unmapped GL Expenses &mdash; total {{ unmapped_total_text | e }}</div>
 		<div>
 			GL belum dipetakan ke bucket:
 			{% for item in unmapped_preview %}
-				{{ item.account_name }} ({{ item.amount_text }}){% if not loop.last %}, {% endif %}
+				{{ item.account_name | e }} ({{ item.amount_text | e }}){% if not loop.last %}, {% endif %}
 			{% endfor %}
-			{% if unmapped_more_count %}+{{ unmapped_more_count }} lainnya{% endif %}
+			{% if unmapped_more_count %}+{{ unmapped_more_count | e }} lainnya{% endif %}
 		</div>
 	</div>
 	{% endif %}
@@ -278,27 +278,27 @@
 			<td style="width:25%">
 				<div class="pdf-kpi">
 					<div class="pdf-kpi-label">SALDO AWAL</div>
-					<div class="pdf-kpi-value">{{ opening_text }}</div>
+					<div class="pdf-kpi-value">{{ opening_text | e }}</div>
 					<div class="pdf-kpi-caption">Opening bank/cash anchor periode</div>
 				</div>
 			</td>
 			<td style="width:48%">
 				<div class="pdf-kpi pdf-kpi-gross">
 					<div class="pdf-kpi-label">GROSS REVENUE</div>
-					<div class="pdf-kpi-value pdf-kpi-value-sm">{{ gross_text }}</div>
+					<div class="pdf-kpi-value pdf-kpi-value-sm">{{ gross_text | e }}</div>
 					<table class="pdf-bridge-table">
 						<tr>
 							<td class="pdf-bridge-cell">
 								<div class="pdf-bridge-label">CASH COLLECTED</div>
-								<div class="pdf-bridge-value">{{ cash_collected_text }}</div>
+								<div class="pdf-bridge-value">{{ cash_collected_text | e }}</div>
 							</td>
 							<td class="pdf-bridge-cell">
 								<div class="pdf-bridge-label">CITY LEDGER / UNPAID</div>
-								<div class="pdf-bridge-value">{{ city_ledger_unpaid_text }}</div>
+								<div class="pdf-bridge-value">{{ city_ledger_unpaid_text | e }}</div>
 							</td>
 							<td class="pdf-bridge-cell is-static">
 								<div class="pdf-bridge-label">+ LATE OTA SETTLED</div>
-								<div class="pdf-bridge-value">{{ late_ota_text }}</div>
+								<div class="pdf-bridge-value">{{ late_ota_text | e }}</div>
 							</td>
 						</tr>
 					</table>
@@ -307,7 +307,7 @@
 			<td style="width:27%">
 				<div class="pdf-kpi pdf-kpi-available">
 					<div class="pdf-kpi-label">TOTAL DANA TERSEDIA <small>Cash Basis</small></div>
-					<div class="pdf-kpi-value">{{ available_text }}</div>
+					<div class="pdf-kpi-value">{{ available_text | e }}</div>
 					<div class="pdf-kpi-caption">Saldo awal + dana masuk tunai</div>
 				</div>
 			</td>
@@ -334,10 +334,10 @@
 					<table class="pdf-card-head">
 						<tr>
 							<td>
-								<h2 class="pdf-card-title">{{ donut_title }}</h2>
-								<p class="pdf-card-sub">{{ donut_subtitle }}</p>
+								<h2 class="pdf-card-title">{{ donut_title | e }}</h2>
+								<p class="pdf-card-sub">{{ donut_subtitle | e }}</p>
 							</td>
-							<td style="text-align:right;vertical-align:top;width:34px"><span class="pdf-chip">{{ donut_chip_text }}</span></td>
+							<td style="text-align:right;vertical-align:top;width:34px"><span class="pdf-chip">{{ donut_chip_text | e }}</span></td>
 						</tr>
 					</table>
 					<table class="pdf-donut-body">
@@ -347,10 +347,10 @@
 								<table class="pdf-legend-table">
 									{% for item in donut_legend %}
 									<tr>
-										<td class="pdf-legend-dot-cell"><span class="pdf-legend-dot" style="background:{{ item.color }}"></span></td>
-										<td class="pdf-legend-label">{{ item.label }}</td>
-										<td class="pdf-legend-pct">{{ item.pct_text }}</td>
-										<td class="pdf-legend-amount{% if item.is_deficit %} is-negative{% endif %}">{{ item.amount_text }}</td>
+										<td class="pdf-legend-dot-cell"><span class="pdf-legend-dot" style="background:{{ item.color | e }}"></span></td>
+										<td class="pdf-legend-label">{{ item.label | e }}</td>
+										<td class="pdf-legend-pct">{{ item.pct_text | e }}</td>
+										<td class="pdf-legend-amount{% if item.is_deficit %} is-negative{% endif %}">{{ item.amount_text | e }}</td>
 									</tr>
 									{% endfor %}
 								</table>
@@ -367,7 +367,7 @@
 								<h2 class="pdf-card-title">Ringkasan</h2>
 								<p class="pdf-card-sub">Gross vs Collected dan rekonsiliasi bank anchor.</p>
 							</td>
-							<td class="pdf-status-cell"><span class="pdf-badge-sm {{ status_class }}">{{ status_label }}</span></td>
+							<td class="pdf-status-cell"><span class="pdf-badge-sm {{ status_class | e }}">{{ status_label | e }}</span></td>
 						</tr>
 					</table>
 
@@ -375,19 +375,19 @@
 					<table class="pdf-row-table">
 						<tr class="is-primary">
 							<td class="pdf-row-label">Gross Revenue <span class="arrow">&rarr;</span></td>
-							<td class="pdf-row-value">{{ gross_text }}</td>
+							<td class="pdf-row-value">{{ gross_text | e }}</td>
 						</tr>
 						<tr>
 							<td class="pdf-row-label">Cash Collected</td>
-							<td class="pdf-row-value">{{ cash_collected_text }}</td>
+							<td class="pdf-row-value">{{ cash_collected_text | e }}</td>
 						</tr>
 						<tr>
 							<td class="pdf-row-label">City Ledger / Unpaid</td>
-							<td class="pdf-row-value">{{ city_ledger_unpaid_text }}</td>
+							<td class="pdf-row-value">{{ city_ledger_unpaid_text | e }}</td>
 						</tr>
 						<tr>
 							<td class="pdf-row-label">+ Late OTA Settled</td>
-							<td class="pdf-row-value">{{ late_ota_text }}</td>
+							<td class="pdf-row-value">{{ late_ota_text | e }}</td>
 						</tr>
 					</table>
 
@@ -396,13 +396,13 @@
 					<table class="pdf-row-table">
 						{% for bucket in bucket_rows %}
 						<tr>
-							<td class="pdf-row-label"><span class="pdf-row-dot" style="background:{{ bucket.color }}"></span>{{ bucket.name }}</td>
-							<td class="pdf-row-value">{{ bucket.amount_text }}</td>
+							<td class="pdf-row-label"><span class="pdf-row-dot" style="background:{{ bucket.color | e }}"></span>{{ bucket.name | e }}</td>
+							<td class="pdf-row-value">{{ bucket.amount_text | e }}</td>
 						</tr>
 						{% endfor %}
 						<tr class="is-total">
 							<td class="pdf-row-label">Total Pengeluaran</td>
-							<td class="pdf-row-value">{{ total_outflows_text }}</td>
+							<td class="pdf-row-value">{{ total_outflows_text | e }}</td>
 						</tr>
 					</table>
 					{% else %}
@@ -415,13 +415,13 @@
 							<td>
 								<div class="pdf-recon-row">
 									<div class="pdf-recon-label">Expected Sisa Saldo</div>
-									<div class="pdf-recon-value">{{ expected_sisa_text }}</div>
+									<div class="pdf-recon-value">{{ expected_sisa_text | e }}</div>
 								</div>
 							</td>
 							<td>
 								<div class="pdf-recon-row">
 									<div class="pdf-recon-label">Actual Bank Closing</div>
-									<div class="pdf-recon-value">{{ actual_closing_text }}</div>
+									<div class="pdf-recon-value">{{ actual_closing_text | e }}</div>
 								</div>
 							</td>
 						</tr>
@@ -430,12 +430,12 @@
 						<tr>
 							<td class="pdf-selisih-label">Selisih / Unrecorded</td>
 							<td class="pdf-selisih-right">
-								<span class="pdf-selisih-value">{{ selisih_text }}</span>
-								<span class="pdf-badge-sm {{ status_class }}">{{ status_label }}</span>
+								<span class="pdf-selisih-value">{{ selisih_text | e }}</span>
+								<span class="pdf-badge-sm {{ status_class | e }}">{{ status_label | e }}</span>
 							</td>
 						</tr>
 					</table>
-					<p class="pdf-note">Toleransi rekonsiliasi: {{ tolerance_text }}{% if not has_closing_anchor %} &middot; Closing anchor belum tersedia{% endif %}{% if not has_opening_anchor %} &middot; Opening anchor belum tersedia{% endif %}</p>
+					<p class="pdf-note">Toleransi rekonsiliasi: {{ tolerance_text | e }}{% if not has_closing_anchor %} &middot; Closing anchor belum tersedia{% endif %}{% if not has_opening_anchor %} &middot; Opening anchor belum tersedia{% endif %}</p>
 				</section>
 			</td>
 		</tr>
@@ -446,15 +446,15 @@
 			<td class="pdf-footer-left">
 				<div class="pdf-footer-kicker">Expected Sisa Saldo</div>
 				<div class="pdf-footer-title">SISA SALDO</div>
-				<div class="pdf-footer-sub">{{ footer_sub }}</div>
+				<div class="pdf-footer-sub">{{ footer_sub | e }}</div>
 			</td>
 			<td class="pdf-footer-right">
-				<div class="pdf-footer-value">{{ expected_sisa_text }}</div>
-				<span class="pdf-footer-status">{{ status_label }}</span>
+				<div class="pdf-footer-value">{{ expected_sisa_text | e }}</div>
+				<span class="pdf-footer-status">{{ status_label | e }}</span>
 			</td>
 		</tr>
 	</table>
-	<div class="pdf-meta">Daily Inn Executive Cashflow Snapshot &middot; {{ company }} &middot; {{ period_text }} &middot; {{ currency }}</div>
+	<div class="pdf-meta">Daily Inn Executive Cashflow Snapshot &middot; {{ company | e }} &middot; {{ period_text | e }} &middot; {{ currency | e }}</div>
 </div>
 </body>
 </html>

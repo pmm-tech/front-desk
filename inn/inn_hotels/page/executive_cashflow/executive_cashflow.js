@@ -799,9 +799,9 @@ html, body { margin: 0; padding: 0; background: #f3f1ec; }
 
 		notifyExport(message, indicator) {
 			if (window.frappe && typeof frappe.show_alert === "function") {
-				frappe.show_alert({ message, indicator: indicator || "blue" });
+				frappe.show_alert({ message: esc(message), indicator: indicator || "blue" });
 			} else if (window.frappe && typeof frappe.msgprint === "function") {
-				frappe.msgprint(message);
+				frappe.msgprint(esc(message));
 			}
 		}
 

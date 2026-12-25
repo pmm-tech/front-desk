@@ -10,6 +10,7 @@ on a standard-shaped fixture COA.
 """
 
 import unittest
+from unittest.mock import patch
 
 import frappe
 
@@ -17,6 +18,8 @@ from inn.inn_hotels.cashflow import dry_run_reconciliation as dry_run
 from inn.inn_hotels.cashflow.setup import (
 	DEFAULT_BUCKETS,
 	DEFAULT_NON_CASH_MODES,
+	_assert_seeder_allowed,
+	_assert_single_company,
 	classify_expense_account,
 	find_reference_accounts,
 	plan_default_buckets,
@@ -400,6 +403,73 @@ class TestDefaultSeederDB(unittest.TestCase):
 		settings = frappe.get_single("Inn Cashflow Settings")
 		self.assertFalse(settings.hotel_title)
 		self.assertEqual(settings.get("non_cash_modes") or [], [])
+
+	def test_seeder_guard_config_matrix_and_blocked_sites(self):
+		with self.assertRaises(frappe.ValidationError):
+			_assert_seeder_allowed(
+				site="ihram.dailyinn.id",
+				conf={"developer_mode": 1, "allow_cashflow_seeder": 1},
+				in_test=False,
+			)
+		with self.assertRaises(frappe.ValidationError):
+			_assert_seeder_allowed(
+				site="IHRAM-BDG.DAILYINN.ID:8000",
+				conf={"developer_mode": 1, "allow_cashflow_seeder": 1},
+				in_test=True,
+			)
+		for conf in (
+			{},
+			{"developer_mode": 1},
+			{"allow_cashflow_seeder": 1},
+			{"developer_mode": 0, "allow_cashflow_seeder": 1},
+			{"developer_mode": 1, "allow_cashflow_seeder": "0"},
+			{"developer_mode": 1, "allow_cashflow_seeder": False},
+		):
+			with self.assertRaises(frappe.ValidationError, msg=str(conf)):
+				_assert_seeder_allowed(
+					site="front-desk.localhost", conf=conf, in_test=False
+				)
+		_assert_seeder_allowed(
+			site="front-desk.localhost",
+			conf={"developer_mode": 1, "allow_cashflow_seeder": 1},
+			in_test=False,
+		)
+		# Test runner bypasses only dev-mode/opt-in, never the production blocklist.
+		with self.assertRaises(frappe.ValidationError):
+			_assert_seeder_allowed(
+				site="ihram.dailyinn.id",
+				conf={"developer_mode": 1, "allow_cashflow_seeder": 1},
+				in_test=True,
+			)
+
+	def test_seeder_aborts_without_explicit_dev_site_opt_in(self):
+		with patch.dict(frappe.local.flags, {"in_test": False}):
+			for site in ("ihram.dailyinn.id", "ihram-bdg.dailyinn.id"):
+				with patch.object(frappe.local, "site", site):
+					with self.assertRaises(frappe.ValidationError):
+						seed_default_buckets(company=COMPANY, commit=False)
+					with self.assertRaises(frappe.ValidationError):
+						preview_default_buckets(company=COMPANY)
+			with patch.object(frappe.local, "site", "front-desk.localhost"):
+				for conf in (
+					{"developer_mode": 0, "allow_cashflow_seeder": 1},
+					{"developer_mode": 1, "allow_cashflow_seeder": 0},
+					{"developer_mode": 1, "allow_cashflow_seeder": None},
+				):
+					with patch.dict(frappe.conf, conf, clear=False):
+						with self.assertRaises(frappe.ValidationError, msg=str(conf)):
+							seed_default_buckets(company=COMPANY, commit=False)
+		self.assertFalse(
+			frappe.db.exists("Inn Cashflow Bucket", DEFAULT_BUCKET_NAMES[0])
+		)
+		settings = frappe.get_single("Inn Cashflow Settings")
+		self.assertFalse(settings.default_company)
+
+	def test_single_company_guard_rejects_different_company(self):
+		_assert_single_company("Company A", "")
+		_assert_single_company("Company A", "Company A")
+		with self.assertRaises(frappe.ValidationError):
+			_assert_single_company("Company A", "Company B")
 
 	def test_seed_creates_five_buckets_and_default_settings(self):
 		report = seed_default_buckets(company=COMPANY, commit=False)

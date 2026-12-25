@@ -504,6 +504,60 @@ class TestCashflowDashboardApi(unittest.TestCase):
 		self.assertNotIn("http", html.replace("http://www.w3.org/2000/svg", ""))
 		self.assertNotIn("url(", html)
 
+	def test_export_template_escapes_hostile_labels(self):
+		payload = get_summary(
+			from_date="2029-01-01", to_date="2029-03-31", company=self.company
+		)
+		hostile_img = "<img src=x onerror=alert(1)>"
+		hostile_subtitle = "<b>Subtitle</b>"
+		hostile_company = "<script>alert(company)</script>"
+		hostile_currency = "<i>IDR</i>"
+		hostile_detail = "<u>Provisional</u>"
+		hostile_account = "<i>Evil</i>"
+		hostile_bucket = "<svg onload=alert(2)>"
+
+		payload["hotel_title"] = hostile_img
+		payload["hotel_subtitle"] = hostile_subtitle
+		payload["company"] = hostile_company
+		payload["currency"] = hostile_currency
+		payload["period"]["is_provisional"] = True
+		payload["period"]["banner_reason"] = hostile_detail
+		payload["outflows"]["unmapped_gl_expenses"] = [
+			{"account": "6999", "account_name": hostile_account, "amount": 123456}
+		]
+		payload["outflows"]["unmapped_gl_total"] = 123456
+		payload["outflows"]["buckets"] = [
+			{
+				"bucket_name": hostile_bucket,
+				"color_hex": "#4F46E5",
+				"total_amount": 1000000,
+				"pct_of_available": 10,
+			}
+		]
+		payload["outflows"]["total_outflows"] = 1000000
+
+		view = build_export_view(payload)
+		html = frappe.render_template(
+			"templates/cashflow/executive_cashflow_pdf.html", view
+		)
+		for hostile in (
+			hostile_img,
+			hostile_subtitle,
+			hostile_company,
+			hostile_currency,
+			hostile_detail,
+			hostile_account,
+			hostile_bucket,
+		):
+			self.assertNotIn(hostile, html)
+		self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html)
+		self.assertIn("&lt;b&gt;Subtitle&lt;/b&gt;", html)
+		self.assertIn("&lt;script&gt;alert(company)&lt;/script&gt;", html)
+		self.assertIn("&lt;i&gt;IDR&lt;/i&gt;", html)
+		self.assertIn("&lt;u&gt;Provisional&lt;/u&gt;", html)
+		self.assertIn("&lt;i&gt;Evil&lt;/i&gt;", html)
+		self.assertIn("&lt;svg onload=alert(2)&gt;", html)
+
 	def test_export_pdf_role_guard_and_argument_validation(self):
 		frappe.set_user(self.res_user)
 		try:

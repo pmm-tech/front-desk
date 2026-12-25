@@ -2,7 +2,8 @@
 # For license information, please see license.txt
 """Per-site default configuration for the DailyInn Executive Cashflow dashboard.
 
-Run manually from a bench shell (never automatically during ``bench migrate``)::
+Run manually from an explicit dev/bench shell (never automatically during
+``bench migrate``)::
 
 	# preview first (read-only)
 	bench --site <site> execute \
@@ -15,6 +16,22 @@ Run manually from a bench shell (never automatically during ``bench migrate``)::
 	# re-running is safe: existing buckets/fields/rows are skipped, never overwritten
 	bench --site <site> execute \
 		inn.inn_hotels.cashflow.setup.seed_default_buckets --kwargs '{"company": "<Company>"}'
+
+Production safety guard
+-----------------------
+Both ``preview_default_buckets`` and ``seed_default_buckets`` fail closed
+before any reads/writes unless all of these are true:
+
+* ``frappe.local.site`` is NOT one of the production sites
+  ``ihram.dailyinn.id`` / ``ihram-bdg.dailyinn.id`` (always refused, even
+  when a test runner sets ``frappe.flags.in_test``);
+* ``developer_mode`` is enabled in ``site_config.json``; and
+* ``allow_cashflow_seeder=1`` is explicitly set in ``site_config.json`` for
+  the dev/bench site (``bench --site <dev-site> set-config
+  allow_cashflow_seeder 1``).
+
+The test runner (``frappe.flags.in_test``) bypasses only the developer-mode
+and opt-in checks; the production-site blocklist is never bypassed.
 
 The seeder inspects the site's actual Chart of Accounts (``- HDI`` on Jakarta,
 ``- HDB`` on Bandung) and maps existing leaf Expense accounts into the default
@@ -46,6 +63,8 @@ from frappe.utils import flt
 
 DEFAULT_RECONCILIATION_TOLERANCE = 100_000
 DEFAULT_HOTEL_SUBTITLE = "Executive Cashflow"
+CASHFLOW_SEEDER_ALLOW_FLAG = "allow_cashflow_seeder"
+BLOCKED_PRODUCTION_SITES = frozenset({"ihram.dailyinn.id", "ihram-bdg.dailyinn.id"})
 
 DEFAULT_NON_CASH_MODES = (
 	{"mode_of_payment": "City Ledger", "classification": "City Ledger"},
@@ -371,6 +390,54 @@ def _ensure_mode_of_payment(mode, report):
 	report["created_modes"].append(mode)
 
 
+def _config_flag_enabled(value):
+	if isinstance(value, bool):
+		return value
+	if isinstance(value, (int, float)):
+		return value == 1
+	return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalized_site_name(site=None):
+	raw = site if site is not None else getattr(frappe.local, "site", "")
+	return str(raw or "").strip().lower().split(":", 1)[0].rstrip(".")
+
+
+def _assert_seeder_allowed(site=None, conf=None, in_test=None):
+	"""Fail closed unless this is an explicit, non-production dev/bench site."""
+	site_name = _normalized_site_name(site)
+	if site_name in BLOCKED_PRODUCTION_SITES:
+		frappe.throw(
+			f"Cashflow seeder is disabled on production site {site_name!r}; "
+			"this operation is only allowed on an explicit dev/bench site."
+		)
+	if in_test is None:
+		in_test = bool(getattr(frappe.flags, "in_test", False))
+	if in_test:
+		return
+	config = frappe.conf if conf is None else conf
+	if not _config_flag_enabled(config.get("developer_mode")):
+		frappe.throw(
+			"Cashflow seeder refused: developer_mode is off. Run it only on an "
+			"explicit dev/bench site with developer_mode=1."
+		)
+	if not _config_flag_enabled(config.get(CASHFLOW_SEEDER_ALLOW_FLAG)):
+		frappe.throw(
+			"Cashflow seeder refused: site_config.json must explicitly opt in "
+			f"with {CASHFLOW_SEEDER_ALLOW_FLAG}=1 (dev/bench sites only)."
+		)
+
+
+def _assert_single_company(company, current_company):
+	current = (current_company or "").strip()
+	if current and current != company:
+		frappe.throw(
+			f"Inn Cashflow Settings.default_company is already {current!r}; "
+			f"refusing to seed {company!r} on the same site. Cashflow settings "
+			"support one company per site; use a separate site for another company."
+		)
+
+
 def _seed_settings(company, report):
 	settings = frappe.get_single("Inn Cashflow Settings")
 	was_new = bool(settings.get("__islocal"))
@@ -558,6 +625,7 @@ def _resolve_target_company(company):
 
 def preview_default_buckets(company=None):
 	"""Read-only preview of what :func:`seed_default_buckets` would create."""
+	_assert_seeder_allowed()
 	company = _resolve_target_company(company)
 	accounts = frappe.get_all(
 		"Account",
@@ -566,6 +634,7 @@ def preview_default_buckets(company=None):
 	)
 	plans = plan_default_buckets(company, accounts)
 	settings = frappe.get_single("Inn Cashflow Settings")
+	_assert_single_company(company, settings.default_company)
 	existing_buckets = {
 		spec["bucket_name"]: bool(_existing_bucket(spec["bucket_name"]))
 		for spec in DEFAULT_BUCKETS
@@ -625,7 +694,12 @@ def seed_default_buckets(company=None, commit=True):
 	Returns a report dict with created/skipped items and warnings. Set
 	``commit=False`` when calling from tests/manual transactions.
 	"""
+	_assert_seeder_allowed()
 	company = _resolve_target_company(company)
+	_assert_single_company(
+		company,
+		frappe.db.get_single_value("Inn Cashflow Settings", "default_company"),
+	)
 	report = _build_report(company)
 
 	accounts = frappe.get_all(
