@@ -7,7 +7,7 @@ import datetime
 import frappe
 from frappe.model.document import Document
 from frappe.utils import getdate
-from inn.inn_hotels.doctype.inn_room_rate.inn_room_rate import get_actual_room_rate_breakdown_check_commission
+from inn.inn_hotels.doctype.inn_room_rate.inn_room_rate import compute_effective_rate_breakdown
 
 
 def calculate_room_move_booking_boundaries(old_start, old_end, move_date=None):
@@ -123,8 +123,12 @@ def create_move_room_by_reservation(reservation_id, mv_room_type, mv_bed_type, m
 	# Update reservation
 	reservation_doc.actual_room_id = mv_room_id
 	if int(mv_change_rate) == 1:
-		room_rate_tax, room_rate, breakfast_tax, breakfast_rate = get_actual_room_rate_breakdown_check_commission(mv_room_rate,
-																								 mv_actual_room_rate, reservation_id)
+		room_rate_tax, room_rate, breakfast_tax, breakfast_rate, _ = compute_effective_rate_breakdown(
+			room_rate_id=mv_room_rate,
+			actual_room_rate=float(mv_actual_room_rate),
+			channel=reservation_doc.channel,
+			apply_exclude_tax=True,
+		)
 		reservation_doc.room_rate = mv_room_rate
 		reservation_doc.actual_room_rate = float(mv_actual_room_rate)
 		reservation_doc.actual_room_rate_tax = room_rate_tax

@@ -9,11 +9,46 @@ import json
 import random
 import string
 from frappe.model.document import Document
+from frappe.utils import flt
 from inn.inn_hotels.doctype.inn_channel.inn_channel import check_channel_commission, PROFIT_SHARING_ENABLED, PROFIT_SHARING_TYPE_PERCENTAGE
 from inn.inn_hotels.doctype.inn_folio.inn_folio import close_folio, get_balance_by_reservation, create_folio
+from inn.inn_hotels.doctype.inn_room_rate.inn_room_rate import compute_effective_rate_breakdown
 
 class InnReservation(Document):
-	pass
+	def validate(self):
+		self._sync_effective_rate_breakdown()
+
+	def _sync_effective_rate_breakdown(self):
+		"""Keep reservation tax/nett breakdown aligned with night-audit posting (Option A).
+
+		Only recomputes for active stays (Reserved, In House) so closed/historical
+		Finish, Cancel, and No Show records are never modified.
+		"""
+		if self.status not in ("Reserved", "In House"):
+			return
+
+		actual_rate = flt(self.actual_room_rate)
+		if actual_rate <= 0:
+			if actual_rate == 0:
+				self.nett_actual_room_rate = 0
+				self.nett_actual_breakfast_rate = 0
+				self.actual_room_rate_tax = None
+				self.actual_breakfast_rate_tax = None
+			return
+
+		if not self.room_rate or not frappe.db.exists("Inn Room Rate", self.room_rate):
+			return
+
+		room_tax, nett_room, bf_tax, nett_bf, _ = compute_effective_rate_breakdown(
+			room_rate_id=self.room_rate,
+			actual_room_rate=actual_rate,
+			channel=self.channel,
+			apply_exclude_tax=True,
+		)
+		self.actual_room_rate_tax = room_tax
+		self.nett_actual_room_rate = nett_room
+		self.actual_breakfast_rate_tax = bf_tax
+		self.nett_actual_breakfast_rate = nett_bf
 
 @frappe.whitelist()
 def check_in_reservation(reservation_id):
