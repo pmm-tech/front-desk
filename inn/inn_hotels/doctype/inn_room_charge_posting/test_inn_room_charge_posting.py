@@ -938,8 +938,167 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(len(rcp2.already_posted), 0)
 		self.assertEqual(len(rcp2.tobe_posted), 1)
 
-	def _simulate_normal_posted_rows(self, gross, breakdown, tax_accounts):
-		"""Simulate poster splits (incl. rounding plug) for a normal breakdown tuple."""
+	def test_closed_posting_reposts_pending_row_after_correction(self):
+		"""Skipped night can be corrected and re-posted from a Closed posting (never lost)."""
+		bad_rsv, bad_folio = self._make_stay(
+			self.CH_OTA, self.RATE_BF, 50000, room_id=self.ROOM_1
+		)
+		good_rsv, good_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		bad_rsv.reload()
+		good_rsv.reload()
+		rcp = self._make_rcp([(bad_rsv, bad_folio), (good_rsv, good_folio)])
+
+		result = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		self.assertIn("<b>Skipped</b>", result)
+		rcp.reload()
+		self.assertEqual(len(rcp.tobe_posted), 1)
+		self.assertEqual(rcp.tobe_posted[0].reservation_id, bad_rsv.name)
+		self.assertEqual(len(self._folio_trxs(bad_folio.name)), 0)
+
+		# Close the posting for night audit even though one row is still pending.
+		rcp.status = "Closed"
+		rcp.flags.ignore_links = True
+		rcp.save(ignore_permissions=True)
+		rcp.reload()
+		self.assertEqual(rcp.status, "Closed")
+		self.assertEqual(len(rcp.tobe_posted), 1)
+
+		# Retrying before correction from the Closed posting skips again and keeps the row.
+		still_bad = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		self.assertIn("<b>Skipped</b>", still_bad)
+		self.assertEqual(len(self._folio_trxs(bad_folio.name)), 0)
+		rcp.reload()
+		self.assertEqual(rcp.status, "Closed")
+		self.assertEqual(len(rcp.tobe_posted), 1)
+
+		# Correct the reservation/rate configuration and re-post from the Closed posting.
+		bad_rsv.reload()
+		bad_rsv.room_rate = self.RATE_RO
+		bad_rsv.init_actual_room_rate = 450000
+		bad_rsv.actual_room_rate = 450000
+		bad_rsv.flags.ignore_links = True
+		bad_rsv.save(ignore_permissions=True)
+		bad_rsv.reload()
+		self.assertEqual(bad_rsv.nett_actual_room_rate, 371899.0)
+
+		retry_payload = json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		result2 = post_room_charges(rcp.name, retry_payload)
+		self.assertNotIn("<b>Skipped</b>", result2)
+
+		bad_trxs = self._folio_trxs(bad_folio.name)
+		self.assertEqual(len(bad_trxs), 3)
+		self.assertEqual(sum(t.amount for t in bad_trxs), 450000.0)
+		good_trxs = self._folio_trxs(good_folio.name)
+		self.assertEqual(sum(t.amount for t in good_trxs), 450000.0)
+
+		rcp.reload()
+		self.assertEqual(rcp.status, "Closed")
+		self.assertEqual(len(rcp.tobe_posted), 0)
+		self.assertEqual(len(rcp.already_posted), 2)
+		self.assertEqual(
+			{row.reservation_id for row in rcp.already_posted},
+			{bad_rsv.name, good_rsv.name},
+		)
+		self.assertEqual(rcp.already_posted_total, 900000.0)
+
+	def test_void_then_repost_allowed_and_void_snapshot_ignored(self):
+		"""Voided folio transactions make their snapshots inactive, allowing corrected re-post."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp = self._make_rcp([(rsv, folio)])
+		post_room_charges(rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str))
+
+		old_trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(old_trxs), 3)
+		old_rc = [t for t in old_trxs if t.transaction_type == "Room Charge"][0]
+		rcp.reload()
+		old_snapshot = rcp.already_posted[0]
+		self.assertEqual(old_snapshot.folio_transaction_id, old_rc.name)
+
+		# Mark all transactions from the bundle void but leave the snapshot row in place.
+		for trx in old_trxs:
+			frappe.db.set_value("Inn Folio Transaction", trx.name, "is_void", 1)
+		self.assertTrue(frappe.db.exists("Inn Room Charge Posted", old_snapshot.name))
+
+		# Re-add a pending row on the same posting document and re-post (corrected retry).
+		rsv.reload()
+		rcp.reload()
+		rcp.append(
+			"tobe_posted",
+			{
+				"reservation_id": rsv.name,
+				"folio_id": folio.name,
+				"room_id": rsv.actual_room_id,
+				"customer_id": rsv.customer_id,
+				"room_rate_id": rsv.room_rate,
+				"actual_room_rate": rsv.actual_room_rate,
+			},
+		)
+		rcp.save(ignore_permissions=True)
+		result = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		self.assertNotIn("<b>Skipped</b>", result)
+
+		active_trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(active_trxs), 3)
+		self.assertEqual(sum(t.amount for t in active_trxs), 450000.0)
+		new_rc = [t for t in active_trxs if t.transaction_type == "Room Charge"][0]
+		self.assertNotEqual(new_rc.name, old_rc.name)
+		self.assertEqual(frappe.db.get_value("Inn Folio Transaction", old_rc.name, "is_void"), 1)
+
+		rcp.reload()
+		self.assertEqual(len(rcp.tobe_posted), 0)
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(rcp.already_posted[0].folio_transaction_id, new_rc.name)
+		self.assertEqual(rcp.already_posted_total, 450000.0)
+
+	def test_deleted_transaction_orphan_snapshot_does_not_block_repost(self):
+		"""An orphaned snapshot row (deleted folio transaction) must not block a fresh posting."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp1 = self._make_rcp([(rsv, folio)])
+		post_room_charges(rcp1.name, json.dumps([row.as_dict() for row in rcp1.tobe_posted], default=str))
+
+		old_trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(old_trxs), 3)
+		old_rc = [t for t in old_trxs if t.transaction_type == "Room Charge"][0]
+		rcp1.reload()
+		old_snapshot = rcp1.already_posted[0]
+		self.assertEqual(old_snapshot.folio_transaction_id, old_rc.name)
+
+		# Delete the old folio transaction bundle, leaving the snapshot row orphaned.
+		old_ftb_id = old_trxs[0].ftb_id
+		frappe.db.sql("delete from `tabInn Folio Transaction` where parent = %s", folio.name)
+		frappe.db.sql("delete from `tabInn Folio Transaction Bundle Detail` where parent = %s", old_ftb_id)
+		frappe.db.sql("delete from `tabInn Folio Transaction Bundle` where name = %s", old_ftb_id)
+		self.assertEqual(self._folio_trxs(folio.name), [])
+		self.assertTrue(frappe.db.exists("Inn Room Charge Posted", old_snapshot.name))
+
+		# Fresh posting for the same reservation/room/audit date must be accepted.
+		rcp2 = self._make_rcp([(rsv, folio)])
+		result = post_room_charges(
+			rcp2.name, json.dumps([row.as_dict() for row in rcp2.tobe_posted], default=str)
+		)
+		self.assertNotIn("<b>Skipped</b>", result)
+
+		active_trxs = self._folio_trxs(folio.name)
+		self.assertEqual(len(active_trxs), 3)
+		self.assertEqual(sum(t.amount for t in active_trxs), 450000.0)
+		new_rc = [t for t in active_trxs if t.transaction_type == "Room Charge"][0]
+		self.assertNotEqual(new_rc.name, old_rc.name)
+		rcp2.reload()
+		self.assertEqual(len(rcp2.tobe_posted), 0)
+		self.assertEqual(len(rcp2.already_posted), 1)
+		self.assertEqual(rcp2.already_posted[0].folio_transaction_id, new_rc.name)
+		self.assertEqual(rcp2.already_posted_total, 450000.0)
+
+	def _expected_master_posting_rows(self, gross, breakdown, tax_accounts, tax_breakdowns):
+		"""Reference oracle for what untouched master v1.2.6 posting rows should be."""
 		room_tax, nett_room, bf_tax, nett_bf = breakdown
 		rows = []
 		room_amount = float(int(nett_room))
@@ -973,7 +1132,13 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		if difference > 0:
 			rows[0][1] -= float(difference)
 		elif difference < 0:
-			rounding_account = rcp_mod._get_rounding_tax_account(room_tax)
+			room_tax_rows = tax_breakdowns.get(room_tax) or []
+			rounding_account = None
+			if room_tax_rows:
+				if room_tax_rows[-1].breakdown_rate != 0.0 or len(room_tax_rows) < 2:
+					rounding_account = room_tax_rows[-1].breakdown_account
+				else:
+					rounding_account = room_tax_rows[-2].breakdown_account
 			target = None
 			for row_index in room_tax_row_indexes:
 				if rows[row_index][2] == rounding_account:
@@ -983,24 +1148,15 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			rows[target][1] += float(abs(difference))
 		return [(row[0], row[1]) for row in rows]
 
-	def test_normal_stays_match_master_over_gross_grid(self):
-		"""Ordinary non-excluded stays must match master v1.2.6 to the rupiah over a gross grid."""
-		tax_accounts = {}
-		for tax_id in (self.TAX_21, self.TAX_10):
-			for row in frappe.get_all(
-				"Inn Tax Breakdown",
-				filters={"parent": tax_id},
-				fields=["name", "breakdown_account"],
-			):
-				tax_accounts[row.name] = row.breakdown_account
-
-		# The test settings exclude tax at/below maximum_payment_exclude=200,000;
+	def test_normal_breakdown_matches_master_over_gross_grid(self):
+		"""Ordinary non-excluded stays compute the same breakdown as untouched master helper."""
+		# Test settings exclude tax at/below maximum_payment_exclude=200,000;
 		# ordinary non-excluded OTA stays are grosses above that threshold.
 		grids = (
 			(self.RATE_RO, list(range(201000, 600001, 1000)) + [605000, 1000000]),
 			(self.RATE_BF, list(range(201000, 600001, 1000)) + [605000, 1000000]),
 		)
-		mismatches = 0
+		mismatches = []
 		for room_rate_id, gross_values in grids:
 			for gross in gross_values:
 				master = get_actual_room_rate_breakdown(room_rate_id, gross)
@@ -1008,46 +1164,62 @@ class TestInnRoomChargePosting(unittest.TestCase):
 					room_rate_id, gross, channel=None, apply_exclude_tax=True
 				)
 				if new[4] or new[:4] != master:
-					mismatches += 1
-					continue
-				new_rows = self._simulate_normal_posted_rows(gross, new[:4], tax_accounts)
-				master_rows = self._simulate_normal_posted_rows(gross, master, tax_accounts)
-				if new_rows != master_rows:
-					mismatches += 1
-		self.assertEqual(mismatches, 0)
+					mismatches.append((room_rate_id, gross, master, new))
+		self.assertEqual(mismatches, [])
 
-		# Explicit pinned master values for the two 2x10% examples flagged in review.
-		self.assertEqual(
-			self._simulate_normal_posted_rows(
-				450000,
-				compute_effective_rate_breakdown(self.RATE_RO, 450000)[:4],
-				tax_accounts,
-			),
-			[
+	def test_normal_real_poster_matches_master_expected_rows(self):
+		"""Run the real batch poster over a gross grid and assert actual folio rows."""
+		tax_accounts = {}
+		tax_breakdowns = {}
+		for tax_id in (self.TAX_21, self.TAX_10):
+			rows = frappe.get_all(
+				"Inn Tax Breakdown",
+				filters={"parent": tax_id},
+				fields=["name", "breakdown_account", "breakdown_rate"],
+				order_by="idx asc",
+			)
+			tax_breakdowns[tax_id] = rows
+			for row in rows:
+				tax_accounts[row.name] = row.breakdown_account
+
+		cases = [
+			(self.RATE_RO, 201000),
+			(self.RATE_RO, 250000),
+			(self.RATE_RO, 333333),
+			(self.RATE_RO, 450000),
+			(self.RATE_RO, 500001),
+			(self.RATE_RO, 605000),
+			(self.RATE_RO, 1000000),
+			(self.RATE_BF, 201000),
+			(self.RATE_BF, 333333),
+			(self.RATE_BF, 450000),
+			(self.RATE_BF, 605000),
+			(self.RATE_BF, 1000000),
+		]
+		stays = []
+		for index, (room_rate_id, gross) in enumerate(cases):
+			room_id = self.ROOM_1 if index % 2 == 0 else self.ROOM_2
+			rsv, folio = self._make_stay(self.CH_OTA, room_rate_id, gross, room_id=room_id)
+			stays.append((rsv, folio, room_rate_id, gross))
+
+		rcp = self._make_rcp([(rsv, folio) for rsv, folio, _, _ in stays])
+		result = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+		self.assertNotIn("<b>Skipped</b>", result)
+
+		pinned = {
+			(450000, self.RATE_RO): [
 				("Room Charge", 371899.0),
 				("Room Charge Tax/Service", 37189.0),
 				("Room Charge Tax/Service", 40912.0),
 			],
-		)
-		self.assertEqual(
-			self._simulate_normal_posted_rows(
-				605000,
-				compute_effective_rate_breakdown(self.RATE_RO, 605000)[:4],
-				tax_accounts,
-			),
-			[
+			(605000, self.RATE_RO): [
 				("Room Charge", 499999.0),
 				("Room Charge Tax/Service", 49999.0),
 				("Room Charge Tax/Service", 55002.0),
 			],
-		)
-		self.assertEqual(
-			self._simulate_normal_posted_rows(
-				450000,
-				compute_effective_rate_breakdown(self.RATE_BF, 450000)[:4],
-				tax_accounts,
-			),
-			[
+			(450000, self.RATE_BF): [
 				("Room Charge", 305786.0),
 				("Room Charge Tax/Service", 30578.0),
 				("Room Charge Tax/Service", 33638.0),
@@ -1055,7 +1227,33 @@ class TestInnRoomChargePosting(unittest.TestCase):
 				("Breakfast Charge Tax/Service", 6611.0),
 				("Breakfast Charge Tax/Service", 7272.0),
 			],
-		)
+		}
+
+		rcp.reload()
+		self.assertEqual(len(rcp.tobe_posted), 0)
+		self.assertEqual(len(rcp.already_posted), len(stays))
+		for rsv, folio, room_rate_id, gross in stays:
+			actual_rows = [
+				(t.transaction_type, t.amount) for t in self._folio_trxs(folio.name)
+			]
+			self.assertEqual(sum(amount for _, amount in actual_rows), float(gross))
+			master_breakdown = get_actual_room_rate_breakdown(room_rate_id, gross)
+			expected_rows = self._expected_master_posting_rows(
+				gross, master_breakdown, tax_accounts, tax_breakdowns
+			)
+			self.assertEqual(
+				actual_rows,
+				expected_rows,
+				msg="Real poster mismatch for rate={0} gross={1}".format(room_rate_id, gross),
+			)
+			if (gross, room_rate_id) in pinned:
+				self.assertEqual(
+					actual_rows,
+					pinned[(gross, room_rate_id)],
+					msg="Pinned master mismatch for rate={0} gross={1}".format(
+						room_rate_id, gross
+					),
+				)
 
 	def test_flat_commission_channel_saves_and_posts(self):
 		"""Flat commission channels no longer fail on active Inn Reservation save/posting."""

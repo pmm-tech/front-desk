@@ -446,15 +446,48 @@ def _resolve_audit_date(room_charge_posting_doc):
 	return audit_date
 
 
+def _is_snapshot_active(row, charge_type='Room Charge'):
+	"""Return True only when the snapshot still points to a live folio transaction.
+
+	A snapshot whose folio transaction was voided (``is_void = 1``), deleted
+	(orphaned snapshot), cancelled with its folio (``status = Cancel``), or
+	replaced by another charge type must not block a corrected re-post.
+	"""
+	trx_id = row.get('folio_transaction_id') if isinstance(row, dict) else getattr(row, 'folio_transaction_id', None)
+	if not trx_id:
+		return False
+	trx = frappe.db.get_value(
+		'Inn Folio Transaction',
+		trx_id,
+		['name', 'transaction_type', 'is_void', 'parent'],
+		as_dict=True,
+	)
+	if not trx or trx.is_void:
+		return False
+	if (trx.transaction_type or '') != charge_type:
+		return False
+	folio_status = frappe.db.get_value('Inn Folio', trx.parent, 'status')
+	if folio_status == 'Cancel':
+		return False
+	return True
+
+
 def _is_room_charge_already_posted(
 	room_charge_posting_doc, reservation_id, room_id, audit_date, charge_type='Room Charge'
 ):
-	"""Idempotency key: (reservation, room, audit date, charge type)."""
+	"""Idempotency key: (reservation, room, audit date, charge type), active only.
+
+	Voided or orphaned snapshots are ignored so a corrected re-post is allowed.
+	"""
 	if not reservation_id or not room_id:
 		return False
 
 	for row in room_charge_posting_doc.already_posted or []:
-		if row.reservation_id == reservation_id and row.room_id == room_id:
+		if (
+			row.reservation_id == reservation_id
+			and row.room_id == room_id
+			and _is_snapshot_active(row, charge_type)
+		):
 			return True
 
 	if not audit_date:
@@ -464,12 +497,15 @@ def _is_room_charge_already_posted(
 		"""select p.name
 		   from `tabInn Room Charge Posted` p
 		   inner join `tabInn Room Charge Posting` rcp on rcp.name = p.parent
-		   left join `tabInn Folio Transaction` ft on ft.name = p.folio_transaction_id
+		   inner join `tabInn Folio Transaction` ft on ft.name = p.folio_transaction_id
+		   left join `tabInn Folio` f on f.name = ft.parent
 		   where p.parenttype = 'Inn Room Charge Posting'
 		     and rcp.audit_date = %s
 		     and p.reservation_id = %s
 		     and p.room_id = %s
-		     and coalesce(ft.transaction_type, 'Room Charge') = %s
+		     and ft.transaction_type = %s
+		     and coalesce(ft.is_void, 0) = 0
+		     and coalesce(f.status, 'Open') != 'Cancel'
 		   limit 1""",
 		(audit_date, reservation_id, room_id, charge_type),
 		as_dict=True,
@@ -504,7 +540,7 @@ def _log_posting_skipped(context, parent_id, audit_date, exc):
 		folio_id=folio_id or '(unknown)',
 		parent_id=parent_id,
 		audit_date=audit_date or '(unknown)',
-		reason=exc,
+		reason=str(exc).rstrip('.'),
 	)
 	if not isinstance(exc, RoomChargePostingGuardError):
 		detail += '\n\n' + frappe.get_traceback()
@@ -519,8 +555,21 @@ def _log_posting_skipped(context, parent_id, audit_date, exc):
 
 
 def _run_posting_batch(parent_id, raw_items, individual=False):
+	"""Post pending rows for an Open or Closed posting.
+
+	Closed postings deliberately retain pending rows so night audit can continue
+	when a guard skips a broken reservation/night; the UI offers a "Post Pending
+	Rows" action on Closed documents to retry after correction.
+	"""
 	posting_settings = _load_posting_settings()
 	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
+	# Drop stale voided/orphaned snapshots from this document before posting so
+	# they neither block a corrected re-post nor distort already_posted_total.
+	room_charge_posting_doc.already_posted = [
+		row
+		for row in (room_charge_posting_doc.already_posted or [])
+		if _is_snapshot_active(row)
+	]
 	audit_date = _resolve_audit_date(room_charge_posting_doc)
 	if not audit_date:
 		audit_date = get_last_audit_date()

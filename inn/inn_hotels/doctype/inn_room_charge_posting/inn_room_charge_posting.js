@@ -43,7 +43,7 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 				frm.add_custom_button(__('Close'), function () {
 					if (frm.doc.tobe_posted.length > 0) {
 						frappe.confirm(
-							__("There are still Room Charges in To Be Posted (including any skipped rows). Skipped rows are logged in Error Log and can be corrected and re-posted later. Close this Room Charge Posting anyway so night audit can continue?"),
+							__("There are still Room Charges in To Be Posted (including any skipped rows). They are logged in Error Log and can be corrected and re-posted later from this Closed posting using the Post Pending Rows button. Close this Room Charge Posting anyway so night audit can continue?"),
 							function () {
 								frm.set_value('status', 'Closed');
 								frm.save();
@@ -60,6 +60,23 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 				frm.disable_save();
 				frm.set_df_property('populate', 'hidden', 1);
 				frm.set_df_property('sb2', 'hidden', 1);
+				if (frm.doc.tobe_posted && frm.doc.tobe_posted.length > 0) {
+					frm.set_intro(__("This Room Charge Posting is Closed but still has {0} pending row(s). Correct the reservation/rate configuration and click Post Pending Rows to post them for audit date {1}; pending rows are retained and never discarded.", [frm.doc.tobe_posted.length, frappe.datetime.str_to_user(frm.doc.audit_date)]));
+					frm.add_custom_button(__('Post Pending Rows'), function () {
+						frappe.confirm(__("Post all pending Room Charges from this Closed posting for audit date {0}?", [frappe.datetime.str_to_user(frm.doc.audit_date)]), function () {
+							frappe.call({
+								method: 'inn.inn_hotels.doctype.inn_room_charge_posting.inn_room_charge_posting.post_room_charges',
+								args: {
+									parent_id: frm.doc.name,
+									tobe_posted_list: frm.doc.tobe_posted,
+								},
+								callback: (r) => {
+									show_posting_result(frm, r.message);
+								}
+							});
+						});
+					});
+				}
 			}
 		}
 	},
@@ -102,15 +119,7 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 							tobe_posted_list: trx_selected,
 						},
 						callback: (r) => {
-							if (r.message) {
-								frm.reload_doc();
-								const has_skipped = r.message.indexOf('<b>Skipped</b>') !== -1;
-								frappe.msgprint({
-									title: has_skipped ? __('Room Charge Posting: Some Items Skipped') : __('Room Charge Posting Result'),
-									indicator: has_skipped ? 'orange' : 'green',
-									message: '<ul>' + r.message + '</ul>' + (has_skipped ? '<p>See Error Log for details. Skipped rows remain in To Be Posted.</p>' : '')
-								});
-							}
+							show_posting_result(frm, r.message);
 						}
 					});
 				});
@@ -131,15 +140,7 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 							tobe_posted_list: frm.doc.tobe_posted,
 						},
 						callback: (r) => {
-							if (r.message) {
-								frm.reload_doc();
-								const has_skipped = r.message.indexOf('<b>Skipped</b>') !== -1;
-								frappe.msgprint({
-									title: has_skipped ? __('Room Charge Posting: Some Items Skipped') : __('Room Charge Posting Result'),
-									indicator: has_skipped ? 'orange' : 'green',
-									message: '<ul>' + r.message + '</ul>' + (has_skipped ? '<p>See Error Log for details. Skipped rows remain in To Be Posted.</p>' : '')
-								});
-							}
+							show_posting_result(frm, r.message);
 						}
 					});
 				});
@@ -150,6 +151,20 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 		}
 	}
 });
+
+
+function show_posting_result(frm, message) {
+	if (!message) {
+		return;
+	}
+	frm.reload_doc();
+	const has_skipped = message.indexOf('<b>Skipped</b>') !== -1;
+	frappe.msgprint({
+		title: has_skipped ? __('Room Charge Posting: Some Items Skipped') : __('Room Charge Posting Result'),
+		indicator: has_skipped ? 'orange' : 'green',
+		message: '<ul>' + message + '</ul>' + (has_skipped ? '<p>See Error Log for details. Skipped rows remain in To Be Posted.</p>' : '')
+	});
+}
 
 
 function set_audit_date(frm) {
