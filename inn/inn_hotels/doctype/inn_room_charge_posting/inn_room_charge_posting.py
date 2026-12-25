@@ -32,6 +32,14 @@ from inn.inn_hotels.doctype.inn_tax.inn_tax import calculate_inn_tax_and_charges
 ROUNDING_PLUG_MAX_DIFFERENCE = 10
 
 
+class RoomChargePostingGuardError(frappe.ValidationError):
+	"""Per-reservation room-charge guard failure (batch skips only this item)."""
+
+	def __init__(self, message, error_title=None):
+		super().__init__(message)
+		self.error_title = error_title or 'Room Charge Posting Guard'
+
+
 class InnRoomChargePosting(Document):
 	pass
 
@@ -125,15 +133,20 @@ def _apply_rounding_plug(
 	accumulated_amount,
 	effective_room_tax,
 ):
-	"""Reconcile small integer rounding residuals (<= 10 IDR) and block large drift."""
+	"""Reconcile small integer rounding residuals (<= 10 IDR) and reject large drift.
+
+	Raises RoomChargePostingGuardError so the caller can skip only this reservation/night,
+	log the details, and continue posting the rest of the batch.
+	"""
 	expected_gross = int(reservation.actual_room_rate)
 	difference = math.ceil(accumulated_amount) - expected_gross
 	if difference == 0:
 		return
 
+	guard_title = 'Room Charge Rounding Plug Guard: {0}'.format(reservation.name)
 	if abs(difference) > ROUNDING_PLUG_MAX_DIFFERENCE:
 		msg = (
-			'Room Charge posting aborted for reservation {0}: rounding difference of {1} IDR '
+			'Room Charge posting skipped for reservation {0}: rounding difference of {1} IDR '
 			'exceeds maximum allowed {2} IDR (accumulated={3}, actual_room_rate={4}, '
 			'room_charge={5}, tax={6}).'
 		).format(
@@ -146,39 +159,27 @@ def _apply_rounding_plug(
 			effective_room_tax,
 		)
 		frappe.logger('inn').error(msg)
-		frappe.log_error(
-			title='Room Charge Rounding Plug Guard: {0}'.format(reservation.name),
-			message=msg,
-		)
-		frappe.throw(frappe._(msg), frappe.ValidationError)
+		raise RoomChargePostingGuardError(msg, guard_title)
 
 	if difference > 0:
 		adjusted_room_charge_amount = room_charge_folio_trx.amount - float(difference)
 		if adjusted_room_charge_amount <= 0:
 			msg = (
-				'Room Charge posting aborted for reservation {0}: rounding adjustment of -{1} IDR '
+				'Room Charge posting skipped for reservation {0}: rounding adjustment of -{1} IDR '
 				'would produce non-positive Room Charge ({2}).'
 			).format(reservation.name, difference, adjusted_room_charge_amount)
 			frappe.logger('inn').error(msg)
-			frappe.log_error(
-				title='Room Charge Rounding Plug Guard: {0}'.format(reservation.name),
-				message=msg,
-			)
-			frappe.throw(frappe._(msg), frappe.ValidationError)
+			raise RoomChargePostingGuardError(msg, guard_title)
 		room_charge_folio_trx.amount = adjusted_room_charge_amount
 		room_charge_folio_trx.save()
 	elif difference < 0:
 		if not fdc_folio_trx_tax_name:
 			msg = (
-				'Room Charge posting aborted for reservation {0}: cannot apply rounding plug '
+				'Room Charge posting skipped for reservation {0}: cannot apply rounding plug '
 				'of +{1} IDR because no Room Charge Tax/Service transaction was found.'
 			).format(reservation.name, abs(difference))
 			frappe.logger('inn').error(msg)
-			frappe.log_error(
-				title='Room Charge Rounding Plug Guard: {0}'.format(reservation.name),
-				message=msg,
-			)
-			frappe.throw(frappe._(msg), frappe.ValidationError)
+			raise RoomChargePostingGuardError(msg, guard_title)
 		fdc_folio_trx_tax = frappe.get_doc('Inn Folio Transaction', fdc_folio_trx_tax_name)
 		fdc_folio_trx_tax.amount = fdc_folio_trx_tax.amount + float(abs(difference))
 		fdc_folio_trx_tax.save()
@@ -191,11 +192,6 @@ def _post_single_room_charge(item, parent_id, room_charge_posting_doc, posting_s
 	room_id = item['room_id']
 	customer_id = item['customer_id']
 	room_rate_id = item['room_rate_id']
-
-	# Create Inn Folio Transaction Bundle
-	ftb_doc = frappe.new_doc('Inn Folio Transaction Bundle')
-	ftb_doc.transaction_type = 'Room Charge'
-	ftb_doc.insert()
 
 	accumulated_amount = 0.0
 	fdc_folio_trx_tax_name = ''
@@ -224,7 +220,7 @@ def _post_single_room_charge(item, parent_id, room_charge_posting_doc, posting_s
 	room_charge_amount = float(int(effective_nett_room))
 	if room_charge_amount <= 0:
 		msg = (
-			'Room Charge posting aborted for reservation {0}: computed nett room rate is '
+			'Room Charge posting skipped for reservation {0}: computed nett room rate is '
 			'non-positive ({1}) for actual_room_rate={2} and room_rate={3}.'
 		).format(
 			reservation.name,
@@ -233,11 +229,14 @@ def _post_single_room_charge(item, parent_id, room_charge_posting_doc, posting_s
 			reservation.room_rate,
 		)
 		frappe.logger('inn').error(msg)
-		frappe.log_error(
-			title='Room Charge Posting Guard: {0}'.format(reservation.name),
-			message=msg,
+		raise RoomChargePostingGuardError(
+			msg, 'Room Charge Posting Guard: {0}'.format(reservation.name)
 		)
-		frappe.throw(frappe._(msg), frappe.ValidationError)
+
+	# Create Inn Folio Transaction Bundle only after pre-side-effect validation passes
+	ftb_doc = frappe.new_doc('Inn Folio Transaction Bundle')
+	ftb_doc.transaction_type = 'Room Charge'
+	ftb_doc.insert()
 
 	# Posting Room Charge
 	room_charge_folio_trx = frappe.new_doc('Inn Folio Transaction')
@@ -442,51 +441,190 @@ def _parse_tobe_posted_list(tobe_posted_list):
 	return list(tobe_posted_list)
 
 
-@frappe.whitelist()
-def post_individual_room_charges(parent_id, tobe_posted_list):
-	posting_settings = _load_posting_settings()
-	audit_date_str = get_last_audit_date().strftime('%d-%m-%Y')
-	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
-	item_names = _parse_tobe_posted_list(tobe_posted_list)
+def _resolve_audit_date(room_charge_posting_doc):
+	audit_date = room_charge_posting_doc.audit_date or get_last_audit_date()
+	return audit_date
 
+
+def _is_room_charge_already_posted(
+	room_charge_posting_doc, reservation_id, room_id, audit_date, charge_type='Room Charge'
+):
+	"""Idempotency key: (reservation, room, audit date, charge type)."""
+	if not reservation_id or not room_id:
+		return False
+
+	for row in room_charge_posting_doc.already_posted or []:
+		if row.reservation_id == reservation_id and row.room_id == room_id:
+			return True
+
+	if not audit_date:
+		return False
+
+	existing = frappe.db.sql(
+		"""select p.name
+		   from `tabInn Room Charge Posted` p
+		   inner join `tabInn Room Charge Posting` rcp on rcp.name = p.parent
+		   left join `tabInn Folio Transaction` ft on ft.name = p.folio_transaction_id
+		   where p.parenttype = 'Inn Room Charge Posting'
+		     and rcp.audit_date = %s
+		     and p.reservation_id = %s
+		     and p.room_id = %s
+		     and coalesce(ft.transaction_type, 'Room Charge') = %s
+		   limit 1""",
+		(audit_date, reservation_id, room_id, charge_type),
+		as_dict=True,
+	)
+	return bool(existing)
+
+
+def _format_skipped(reservation_id, room_id, reason):
+	label = frappe.utils.escape_html(str(reservation_id or '(unknown)'))
+	room = frappe.utils.escape_html(str(room_id or ''))
+	reason_html = frappe.utils.escape_html(str(reason or ''))
+	room_part = ' (room {0})'.format(room) if room else ''
+	return '<li><b>Skipped</b> {0}{1}: {2}</li>'.format(label, room_part, reason_html)
+
+
+def _log_posting_skipped(context, parent_id, audit_date, exc):
+	context = context or {}
+	reservation_id = context.get('reservation_id') or context.get('name') or ''
+	room_id = context.get('room_id') or ''
+	folio_id = context.get('folio_id') or ''
+	title = getattr(exc, 'error_title', None) or (
+		'Room Charge Posting Skipped: {0}'.format(reservation_id or 'unknown')
+	)
+	detail = (
+		'Room Charge posting skipped for reservation {reservation_id} (room {room_id}, folio {folio_id}, '
+		'posting {parent_id}, audit date {audit_date}). Reason: {reason}. '
+		'Only this reservation/night was skipped; the rest of the batch continues to post. '
+		'The row remains in Inn Room Charge To Be Posted for correction and retry.'
+	).format(
+		reservation_id=reservation_id or '(unknown)',
+		room_id=room_id or '(unknown)',
+		folio_id=folio_id or '(unknown)',
+		parent_id=parent_id,
+		audit_date=audit_date or '(unknown)',
+		reason=exc,
+	)
+	if not isinstance(exc, RoomChargePostingGuardError):
+		detail += '\n\n' + frappe.get_traceback()
+	frappe.logger('inn').error(detail)
+	log_kwargs = {}
+	if reservation_id and frappe.db.exists('Inn Reservation', reservation_id):
+		log_kwargs = {
+			'reference_doctype': 'Inn Reservation',
+			'reference_name': reservation_id,
+		}
+	frappe.log_error(title=title, message=detail, **log_kwargs)
+
+
+def _run_posting_batch(parent_id, raw_items, individual=False):
+	posting_settings = _load_posting_settings()
+	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
+	audit_date = _resolve_audit_date(room_charge_posting_doc)
+	if not audit_date:
+		audit_date = get_last_audit_date()
+	audit_date_str = audit_date.strftime('%d-%m-%Y') if audit_date else ''
 	return_value = ''
-	for item_name in item_names:
-		item_doc = frappe.get_doc('Inn Room Charge To Be Posted', item_name)
-		return_value += _post_single_room_charge(
-			item=item_doc.as_dict(),
-			parent_id=parent_id,
-			room_charge_posting_doc=room_charge_posting_doc,
-			posting_settings=posting_settings,
-			audit_date_str=audit_date_str,
-		)
+
+	for raw_item in raw_items:
+		if individual:
+			item_name = raw_item
+		else:
+			item_name = raw_item.get('name') if isinstance(raw_item, dict) else None
+
+		if individual and not item_name:
+			return_value += _format_skipped(
+				'', '', 'missing Inn Room Charge To Be Posted name; nothing posted.'
+			)
+			continue
+		if individual and not frappe.db.exists('Inn Room Charge To Be Posted', item_name):
+			return_value += _format_skipped(
+				item_name, '', 'already posted or no longer pending; replay skipped (nothing posted).'
+			)
+			continue
+
+		context = {'name': item_name} if individual else dict(raw_item or {})
+		saved_posted = list(room_charge_posting_doc.already_posted or [])
+		saved_tobe = list(room_charge_posting_doc.tobe_posted or [])
+		savepoint = 'rcp_' + frappe.generate_hash(length=12)
+		frappe.db.savepoint(savepoint)
+		try:
+			item_doc = None
+			if item_name and frappe.db.exists('Inn Room Charge To Be Posted', item_name):
+				item_doc = frappe.get_doc('Inn Room Charge To Be Posted', item_name)
+				if item_doc.parent != parent_id:
+					raise frappe.ValidationError(
+						'Inn Room Charge To Be Posted row {0} belongs to posting {1}, not {2}.'.format(
+							item_name, item_doc.parent, parent_id
+						)
+					)
+				context = item_doc.as_dict()
+			elif individual:
+				raise frappe.ValidationError(
+					'Inn Room Charge To Be Posted row {0} not found.'.format(item_name)
+				)
+
+			if _is_room_charge_already_posted(
+				room_charge_posting_doc,
+				context.get('reservation_id'),
+				context.get('room_id'),
+				audit_date,
+			):
+				frappe.db.release_savepoint(savepoint)
+				return_value += _format_skipped(
+					context.get('reservation_id') or item_name,
+					context.get('room_id') or '',
+					'already posted for audit date {0}; replay skipped (no duplicate postings).'.format(
+						audit_date
+					),
+				)
+				continue
+
+			if item_doc is None:
+				raise frappe.ValidationError(
+					'Inn Room Charge To Be Posted row {0} is missing or not part of posting {1}; '
+					'nothing was posted.'.format(item_name or '(no name)', parent_id)
+				)
+
+			return_value += _post_single_room_charge(
+				item=context,
+				parent_id=parent_id,
+				room_charge_posting_doc=room_charge_posting_doc,
+				posting_settings=posting_settings,
+				audit_date_str=audit_date_str,
+			)
+			frappe.db.release_savepoint(savepoint)
+		except Exception as exc:
+			frappe.db.rollback(save_point=savepoint)
+			room_charge_posting_doc.already_posted = saved_posted
+			room_charge_posting_doc.tobe_posted = saved_tobe
+			_log_posting_skipped(context, parent_id, audit_date, exc)
+			return_value += _format_skipped(
+				context.get('reservation_id') or item_name or '',
+				context.get('room_id') or '',
+				str(exc),
+			)
+			continue
 
 	room_charge_posting_doc.save()
 	calculate_already_posted_total(room_charge_posting_doc.name)
 
 	return return_value
+
+
+@frappe.whitelist()
+def post_individual_room_charges(parent_id, tobe_posted_list):
+	return _run_posting_batch(
+		parent_id, _parse_tobe_posted_list(tobe_posted_list), individual=True
+	)
 
 
 @frappe.whitelist()
 def post_room_charges(parent_id, tobe_posted_list):
-	posting_settings = _load_posting_settings()
-	audit_date_str = get_last_audit_date().strftime('%d-%m-%Y')
-	room_charge_posting_doc = frappe.get_doc('Inn Room Charge Posting', parent_id)
-	items = _parse_tobe_posted_list(tobe_posted_list)
-
-	return_value = ''
-	for item in items:
-		return_value += _post_single_room_charge(
-			item=item,
-			parent_id=parent_id,
-			room_charge_posting_doc=room_charge_posting_doc,
-			posting_settings=posting_settings,
-			audit_date_str=audit_date_str,
-		)
-
-	room_charge_posting_doc.save()
-	calculate_already_posted_total(room_charge_posting_doc.name)
-
-	return return_value
+	return _run_posting_batch(
+		parent_id, _parse_tobe_posted_list(tobe_posted_list), individual=False
+	)
 
 
 def calculate_already_posted_total(room_charge_posting_id):

@@ -7,7 +7,7 @@ import frappe
 import math
 from frappe.model.document import Document
 from frappe.utils import flt
-from inn.inn_hotels.doctype.inn_channel.inn_channel import check_channel_commission, PROFIT_SHARING_ENABLED, PROFIT_SHARING_TYPE_PERCENTAGE
+from inn.inn_hotels.doctype.inn_channel.inn_channel import check_channel_commission, PROFIT_SHARING_ENABLED
 from inn.inn_hotels.doctype.inn_tax.inn_tax import calculate_inn_tax_and_charges, calculate_inn_tax_and_charges_exclude_commision
 
 
@@ -77,6 +77,7 @@ def compute_effective_rate_breakdown(room_rate_id, actual_room_rate, channel=Non
 
 	room_cashback = 0.0
 	breakfast_cashback = 0.0
+	is_commission = False
 	if channel and frappe.db.exists("Inn Channel", channel):
 		pseudo_reservation = frappe._dict(
 			channel=channel,
@@ -90,10 +91,24 @@ def compute_effective_rate_breakdown(room_rate_id, actual_room_rate, channel=Non
 			reservation_price=actual_rate,
 		)
 		if channel_doc.profit_sharing == PROFIT_SHARING_ENABLED:
-			if channel_doc.sharing_type != PROFIT_SHARING_TYPE_PERCENTAGE:
-				raise NotImplementedError("comission type other than percentage is not supported yet")
+			# check_channel_commission resolves both Percentage and Flat cashback
+			# amounts; unknown sharing types raise there.
+			is_commission = True
 			room_cashback = flt(channel_doc.room_cashback)
 			breakfast_cashback = flt(channel_doc.breakfast_cashback)
+
+	# Master parity for ordinary (non-excluded, non-commission) stays.
+	# Historically, master's reservation helper and posting path used the
+	# iterative whole-rupiah floor below (including re-adding breakfast tax),
+	# so keep normal stays posting to the exact same rupiah amounts.
+	if not is_exclude_tax and not is_commission:
+		return (
+			effective_room_tax,
+			flt(get_actual_room_rate_before_from_actual_rate(room_rate_id, actual_rate)),
+			effective_breakfast_tax,
+			flt(room_rate_doc.breakfast_rate),
+			False,
+		)
 
 	final_breakfast_gross = flt(room_rate_doc.final_breakfast_rate_amount)
 	room_gross = actual_rate - final_breakfast_gross
@@ -131,7 +146,12 @@ def get_room_rate_after_tax(room_rate_id):
 
 def get_breakfast_rate_after_tax(room_rate_id):
 	doc = frappe.get_doc('Inn Room Rate', room_rate_id)
+	if not doc.breakfast_tax:
+		return float(doc.breakfast_rate or 0)
 	_, _, breakfast_rate_after_tax = calculate_inn_tax_and_charges(float(doc.breakfast_rate), doc.breakfast_tax)
+	# calculate_inn_tax_and_charges returns a scalar when no breakdown rows exist.
+	if not isinstance(breakfast_rate_after_tax, (list, tuple)):
+		return float(doc.breakfast_rate or 0)
 	return breakfast_rate_after_tax[-1]
 
 @frappe.whitelist()

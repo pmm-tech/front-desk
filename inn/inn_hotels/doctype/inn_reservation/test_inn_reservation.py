@@ -11,7 +11,9 @@ from frappe.utils import add_days
 
 from inn.inn_hotels.doctype.inn_reservation.inn_reservation import check_in_reservation
 from inn.inn_hotels.doctype.inn_room_rate.inn_room_rate import (
+	calculate_total_amount,
 	compute_effective_rate_breakdown,
+	get_actual_room_rate_breakdown,
 	get_actual_room_rate_breakdown_check_commission,
 )
 
@@ -24,6 +26,7 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 	CH_OTA = "_T163R-Traveloka"
 	CH_WALKIN = "_T163R-WalkIn"
 	CH_COMM = "_T163R-Commission"
+	CH_FLAT = "_T163R-FlatCommission"
 	RATE_RO = "_T163R-RateRO"
 	RATE_BF = "_T163R-RateBF"
 	RATE_BF_DIFFTAX = "_T163R-RateBFDiffTax"
@@ -104,7 +107,7 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 		for name in (self.TAX_21, self.TAX_10):
 			frappe.db.sql("delete from `tabInn Tax Breakdown` where parent = %s", name)
 			frappe.db.sql("delete from `tabInn Tax` where name = %s", name)
-		for name in (self.CH_OTA, self.CH_WALKIN, self.CH_COMM):
+		for name in (self.CH_OTA, self.CH_WALKIN, self.CH_COMM, self.CH_FLAT):
 			frappe.db.sql("delete from `tabInn Channel` where name = %s", name)
 		frappe.db.sql("delete from `tabInn Room` where name = %s", self.ROOM_1)
 		frappe.db.sql("delete from `tabInn Room Type` where name = %s", self.ROOM_TYPE)
@@ -139,6 +142,20 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 			           %s, %s, %s, %s, %s, %s, %s, '2020-01-01', '2099-12-31')""",
 			(name, name, self.ROOM_TYPE, final_total, final_bf, room_tax, bf_tax, final_total),
 		)
+		# Run the production validate hook so room_rate/breakfast_rate/total_rate
+		# match production-shaped rate records.
+		rate_doc = frappe.get_doc("Inn Room Rate", name)
+		calculate_total_amount(rate_doc, None)
+		frappe.db.set_value(
+			"Inn Room Rate",
+			name,
+			{
+				"room_rate": rate_doc.room_rate,
+				"breakfast_rate": rate_doc.breakfast_rate,
+				"total_rate": rate_doc.total_rate,
+				"rate_after_tax": rate_doc.rate_after_tax,
+			},
+		)
 
 	def _seed(self):
 		for table, name in (
@@ -160,18 +177,19 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 			           %s, %s, %s, '1', 'Vacant Ready')""",
 			(self.ROOM_1, self.ROOM_1, self.ROOM_TYPE, self.BED_TYPE),
 		)
-		for ch_name, ps, amount in (
-			(self.CH_OTA, 0, 0),
-			(self.CH_WALKIN, 0, 0),
-			(self.CH_COMM, 1, 15),
+		for ch_name, ps, amount, sharing_type in (
+			(self.CH_OTA, 0, 0, "Percentage"),
+			(self.CH_WALKIN, 0, 0, "Percentage"),
+			(self.CH_COMM, 1, 15, "Percentage"),
+			(self.CH_FLAT, 1, 25000, "Flat"),
 		):
 			frappe.db.sql(
 				"""insert into `tabInn Channel`
 				   (name, creation, modified, modified_by, owner, docstatus, idx,
 				    channel_name, profit_sharing, sharing_type, profit_sharing_amount)
 				   values (%s, now(), now(), 'Administrator', 'Administrator', 0, 0,
-				           %s, %s, 'Percentage', %s)""",
-				(ch_name, ch_name, ps, amount),
+				           %s, %s, %s, %s)""",
+				(ch_name, ch_name, ps, sharing_type, amount),
 			)
 
 		self._seed_tax(self.TAX_21, [(10.0, "SC-ACCT"), (10.0, "PB1-ACCT")])
@@ -214,7 +232,7 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 	def test_normal_21_percent_reservation_validate(self):
 		rsv = self._make_reservation(self.CH_OTA, self.RATE_RO, 450000)
 		self.assertEqual(rsv.actual_room_rate_tax, self.TAX_21)
-		self.assertEqual(rsv.nett_actual_room_rate, 371900.0)
+		self.assertEqual(rsv.nett_actual_room_rate, 371899.0)
 		self.assertEqual(rsv.actual_breakfast_rate_tax, self.TAX_21)
 		self.assertEqual(rsv.nett_actual_breakfast_rate, 0.0)
 
@@ -240,7 +258,7 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 		"""Cause 3: switching channel or rate while In House updates tax & nett via validate()."""
 		rsv = self._make_reservation(self.CH_OTA, self.RATE_RO, 450000, status="In House")
 		self.assertEqual(rsv.actual_room_rate_tax, self.TAX_21)
-		self.assertEqual(rsv.nett_actual_room_rate, 371900.0)
+		self.assertEqual(rsv.nett_actual_room_rate, 371899.0)
 
 		# Switch channel to Walk In without touching nett fields manually
 		rsv.channel = self.CH_WALKIN
@@ -255,7 +273,7 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 		rsv.flags.ignore_links = True
 		rsv.save(ignore_permissions=True)
 		self.assertEqual(rsv.actual_room_rate_tax, self.TAX_21)
-		self.assertEqual(rsv.nett_actual_room_rate, 305785.0)
+		self.assertEqual(rsv.nett_actual_room_rate, 305786.0)
 		self.assertEqual(rsv.nett_actual_breakfast_rate, 66115.0)
 
 	def test_whitelisted_breakdown_respects_unsaved_channel_override(self):
@@ -292,6 +310,20 @@ class TestInnReservationRateBreakdown(unittest.TestCase):
 		# Whole rupiah: no fractional truncation drift
 		self.assertEqual(nett_room, float(int(nett_room)))
 		self.assertEqual(nett_bf, float(int(nett_bf)))
+
+	def test_flat_commission_channel_saves_and_computes_breakdown(self):
+		"""Regression: Flat commission channels must save (no NotImplementedError) and compute nett."""
+		rsv = self._make_reservation(self.CH_FLAT, self.RATE_RO, 450000)
+		self.assertEqual(rsv.actual_room_rate_tax, self.TAX_21)
+		# Flat 25,000 cashback: (450,000 - 25,000) / 1.21 = 351,239.669 -> floor 351,239
+		self.assertEqual(rsv.nett_actual_room_rate, 351239.0)
+		self.assertEqual(rsv.nett_actual_breakfast_rate, 0.0)
+
+		# Re-saving an In House flat-commission reservation also succeeds.
+		rsv.status = "In House"
+		rsv.flags.ignore_links = True
+		rsv.save(ignore_permissions=True)
+		self.assertEqual(rsv.nett_actual_room_rate, 351239.0)
 
 	def test_rsv_22984_stale_nett_healed_on_save_and_checkin(self):
 		"""Cause 3 / RSV-22984: 100x stale nett (27,759,049 vs gross 335,884.5) is overwritten on save."""

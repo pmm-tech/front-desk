@@ -36,14 +36,25 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 					frm.set_intro(__("Click Populate/Refresh To Be Posted button to check if there are new Room Charge to be posted."));
 					frm.set_intro(__("If there are no more Room Charge to be posted,  this Room Charge Posting can be Closed"));
 					frm.set_df_property('sb2', 'hidden', 1);
-					frm.add_custom_button(__('Close'), function () {
-						frm.set_value('status', 'Closed');
-						frm.save();
-					});
 				}
 				else {
 					frm.set_df_property('sb2', 'hidden', 0);
 				}
+				frm.add_custom_button(__('Close'), function () {
+					if (frm.doc.tobe_posted.length > 0) {
+						frappe.confirm(
+							__("There are still Room Charges in To Be Posted (including any skipped rows). Skipped rows are logged in Error Log and can be corrected and re-posted later. Close this Room Charge Posting anyway so night audit can continue?"),
+							function () {
+								frm.set_value('status', 'Closed');
+								frm.save();
+							}
+						);
+					}
+					else {
+						frm.set_value('status', 'Closed');
+						frm.save();
+					}
+				});
 			}
 			else {
 				frm.disable_save();
@@ -93,12 +104,12 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 						callback: (r) => {
 							if (r.message) {
 								frm.reload_doc();
-								if (frm.doc.tobe_posted.length == 0) {
-									frappe.msgprint('All Room Charge successfully posted: <br> <ul>' + r.message + '</ul><br> This Room Charge Posting now can be Closed');
-								}
-								else {
-									frappe.msgprint('Room Charge successfully posted: <br> <ul>' + r.message + '</ul>');
-								}
+								const has_skipped = r.message.indexOf('<b>Skipped</b>') !== -1;
+								frappe.msgprint({
+									title: has_skipped ? __('Room Charge Posting: Some Items Skipped') : __('Room Charge Posting Result'),
+									indicator: has_skipped ? 'orange' : 'green',
+									message: '<ul>' + r.message + '</ul>' + (has_skipped ? '<p>See Error Log for details. Skipped rows remain in To Be Posted.</p>' : '')
+								});
 							}
 						}
 					});
@@ -122,7 +133,12 @@ frappe.ui.form.on('Inn Room Charge Posting', {
 						callback: (r) => {
 							if (r.message) {
 								frm.reload_doc();
-								frappe.msgprint('All Room Charge successfully posted: <br> <ul>' + r.message + '</ul><br> This Room Charge Posting now can be Closed');
+								const has_skipped = r.message.indexOf('<b>Skipped</b>') !== -1;
+								frappe.msgprint({
+									title: has_skipped ? __('Room Charge Posting: Some Items Skipped') : __('Room Charge Posting Result'),
+									indicator: has_skipped ? 'orange' : 'green',
+									message: '<ul>' + r.message + '</ul>' + (has_skipped ? '<p>See Error Log for details. Skipped rows remain in To Be Posted.</p>' : '')
+								});
 							}
 						}
 					});

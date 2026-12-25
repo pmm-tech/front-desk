@@ -5,6 +5,7 @@ from __future__ import unicode_literals
 
 import datetime
 import json
+import math
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +20,12 @@ from inn.inn_hotels.doctype.inn_room_charge_posting.inn_room_charge_posting impo
 	post_individual_room_charges,
 	post_room_charges,
 )
+from inn.inn_hotels.doctype.inn_room_rate.inn_room_rate import (
+	calculate_total_amount,
+	compute_effective_rate_breakdown,
+	get_actual_room_rate_breakdown,
+)
+from inn.inn_hotels.doctype.inn_tax.inn_tax import calculate_inn_tax_and_charges
 
 
 class TestInnRoomChargePosting(unittest.TestCase):
@@ -30,6 +37,7 @@ class TestInnRoomChargePosting(unittest.TestCase):
 	CH_OTA = "_T163P-Traveloka"
 	CH_WALKIN = "_T163P-WalkIn"
 	CH_COMM = "_T163P-Commission"
+	CH_FLAT = "_T163P-FlatCommission"
 	RATE_RO = "_T163P-RateRO"
 	RATE_BF = "_T163P-RateBF"
 	RATE_BF_DIFFTAX = "_T163P-RateBFDiffTax"
@@ -183,7 +191,8 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		frappe.db.sql("delete from `tabInn Room Charge Posted` where customer_id = %s", self.CUSTOMER)
 		frappe.db.sql("delete from `tabInn Room Charge To Be Posted` where customer_id = %s", self.CUSTOMER)
 		frappe.db.sql(
-			"delete from `tabError Log` where method like 'Room Charge Rounding Plug Guard: %'"
+			"delete from `tabError Log` where method like 'Room Charge %Guard: %' "
+			"or method like 'Room Charge Posting Skipped: %'"
 		)
 
 		for name in (self.RATE_RO, self.RATE_BF, self.RATE_BF_DIFFTAX, self.RATE_UPGRADE):
@@ -191,7 +200,7 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		for name in (self.TAX_21, self.TAX_10, self.TAX_ZERO_LAST):
 			frappe.db.sql("delete from `tabInn Tax Breakdown` where parent = %s", name)
 			frappe.db.sql("delete from `tabInn Tax` where name = %s", name)
-		for name in (self.CH_OTA, self.CH_WALKIN, self.CH_COMM):
+		for name in (self.CH_OTA, self.CH_WALKIN, self.CH_COMM, self.CH_FLAT):
 			frappe.db.sql("delete from `tabInn Channel` where name = %s", name)
 		for room in (self.ROOM_1, self.ROOM_2):
 			frappe.db.sql("delete from `tabInn Room` where name = %s", room)
@@ -254,6 +263,20 @@ class TestInnRoomChargePosting(unittest.TestCase):
 			           %s, %s, %s, %s, %s, %s, %s, '2020-01-01', '2099-12-31')""",
 			(name, name, self.ROOM_TYPE, final_total, final_bf, room_tax, bf_tax, final_total),
 		)
+		# Run the production validate hook so room_rate/breakfast_rate/total_rate
+		# match production-shaped rate records.
+		rate_doc = frappe.get_doc("Inn Room Rate", name)
+		calculate_total_amount(rate_doc, None)
+		frappe.db.set_value(
+			"Inn Room Rate",
+			name,
+			{
+				"room_rate": rate_doc.room_rate,
+				"breakfast_rate": rate_doc.breakfast_rate,
+				"total_rate": rate_doc.total_rate,
+				"rate_after_tax": rate_doc.rate_after_tax,
+			},
+		)
 
 	def _seed(self):
 		for table, name in (
@@ -291,18 +314,19 @@ class TestInnRoomChargePosting(unittest.TestCase):
 				           %s, %s, %s, '1', 'Occupied Clean')""",
 				(room, room, self.ROOM_TYPE, self.BED_TYPE),
 			)
-		for ch_name, ps, amount in (
-			(self.CH_OTA, 0, 0),
-			(self.CH_WALKIN, 0, 0),
-			(self.CH_COMM, 1, 15),
+		for ch_name, ps, amount, sharing_type in (
+			(self.CH_OTA, 0, 0, "Percentage"),
+			(self.CH_WALKIN, 0, 0, "Percentage"),
+			(self.CH_COMM, 1, 15, "Percentage"),
+			(self.CH_FLAT, 1, 25000, "Flat"),
 		):
 			frappe.db.sql(
 				"""insert into `tabInn Channel`
 				   (name, creation, modified, modified_by, owner, docstatus, idx,
 				    channel_name, profit_sharing, sharing_type, profit_sharing_amount)
 				   values (%s, now(), now(), 'Administrator', 'Administrator', 0, 0,
-				           %s, %s, 'Percentage', %s)""",
-				(ch_name, ch_name, ps, amount),
+				           %s, %s, %s, %s)""",
+				(ch_name, ch_name, ps, sharing_type, amount),
 			)
 
 		self._upsert_trx_type("Room Charge", self.ACCT_DEBIT, self.ACCT_ROOM)
@@ -580,7 +604,7 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		rcp1.reload()
 		rcp2.reload()
 		self.assertEqual(rcp1.already_posted[0].actual_room_rate_tax, self.TAX_21)
-		self.assertEqual(rcp1.already_posted[0].nett_actual_room_rate, 371900.0)
+		self.assertEqual(rcp1.already_posted[0].nett_actual_room_rate, 371899.0)
 		self.assertEqual(rcp1.already_posted[0].is_exclude_tax, 0)
 
 		self.assertEqual(rcp2.already_posted[0].actual_room_rate_tax, self.TAX_10)
@@ -633,43 +657,129 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(sum(t.amount for t in tax_rows), 58294.0)  # 27,759 SC + 30,535 PB1
 		self.assertEqual(sum(t.amount for t in trxs), 335884.0)
 
-	def test_rounding_plug_guard_blocks_rsv_22984_positive_excess(self):
-		"""Mandatory > 10 IDR guard blocks RSV-22984 pattern (+33.25M excess -> negative Room Charge)."""
-		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 335884.5)
-		rcp = self._make_rcp([(rsv, folio)])
+	def _fake_compute_by_actual(self, bad_actual, bad_return):
+		real_compute = rcp_mod.compute_effective_rate_breakdown
+
+		def fake_compute(room_rate_id, actual_room_rate, channel=None, apply_exclude_tax=True):
+			if float(actual_room_rate) == float(bad_actual):
+				return bad_return
+			return real_compute(
+				room_rate_id=room_rate_id,
+				actual_room_rate=actual_room_rate,
+				channel=channel,
+				apply_exclude_tax=apply_exclude_tax,
+			)
+
+		return fake_compute
+
+	def test_rounding_plug_guard_trip_skips_only_affected_and_posts_rest(self):
+		"""A >10 IDR plug-guard trip skips only its reservation/night, logs it, and posts the batch."""
+		bad_rsv, bad_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 335884.5, room_id=self.ROOM_1
+		)
+		good_rsv, good_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		bad_rsv.reload()
+		good_rsv.reload()
+		rcp = self._make_rcp([(bad_rsv, bad_folio), (good_rsv, good_folio)])
+		bundles_before = frappe.db.count("Inn Folio Transaction Bundle")
 
 		with patch.object(
 			rcp_mod,
 			"compute_effective_rate_breakdown",
-			return_value=(self.TAX_21, 27759049.0, self.TAX_21, 0.0, False),
+			side_effect=self._fake_compute_by_actual(
+				335884.5, (self.TAX_21, 27759049.0, self.TAX_21, 0.0, False)
+			),
 		):
-			with self.assertRaises(frappe.ValidationError) as ctx:
-				post_room_charges(
-					rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
-				)
-			frappe.db.rollback()
+			result = post_room_charges(
+				rcp.name,
+				json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str),
+			)
 
-		self.assertIn("exceeds maximum allowed {0} IDR".format(ROUNDING_PLUG_MAX_DIFFERENCE), str(ctx.exception))
-		# Nothing committed to folio after rollback
-		self.assertEqual(len(self._folio_trxs(folio.name)), 0)
+		self.assertIn("<b>Skipped</b>", result)
+		self.assertIn(bad_rsv.name, result)
+		self.assertIn(
+			"exceeds maximum allowed {0} IDR".format(ROUNDING_PLUG_MAX_DIFFERENCE), result
+		)
 
-	def test_rounding_plug_guard_blocks_pb1_dump_negative_shortfall(self):
-		"""Mandatory > 10 IDR guard blocks Bandung Jan-2025 Tiket.com pattern (dumping shortfall into PB1)."""
-		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 311006)
-		rcp = self._make_rcp([(rsv, folio)])
+		# Good reservation posted normally; bad reservation left with zero side effects.
+		good_trxs = self._folio_trxs(good_folio.name)
+		self.assertEqual(len(good_trxs), 3)
+		self.assertEqual(sum(t.amount for t in good_trxs), 450000.0)
+		good_rc = [t for t in good_trxs if t.transaction_type == "Room Charge"][0]
+		self.assertEqual(good_rc.amount, 371899.0)
+		self.assertEqual(len(self._folio_trxs(bad_folio.name)), 0)
+		self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), bundles_before + 1)
 
-		# Stale low nett 123,968 against gross 311,006 -> accumulated ~150,001 -> difference ~-161,005
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(rcp.already_posted[0].reservation_id, good_rsv.name)
+		self.assertEqual(len(rcp.tobe_posted), 1)
+		self.assertEqual(rcp.tobe_posted[0].reservation_id, bad_rsv.name)
+
+		errors = frappe.get_all(
+			"Error Log",
+			filters={"method": "Room Charge Rounding Plug Guard: {0}".format(bad_rsv.name)},
+			fields=["name", "error", "reference_doctype", "reference_name"],
+		)
+		self.assertEqual(len(errors), 1)
+		self.assertEqual(errors[0].reference_doctype, "Inn Reservation")
+		self.assertEqual(errors[0].reference_name, bad_rsv.name)
+		self.assertIn(bad_rsv.name, errors[0].error)
+		self.assertIn(self.ROOM_1, errors[0].error)
+		self.assertIn("exceeds maximum allowed", errors[0].error)
+		self.assertIn(str(rcp.audit_date), errors[0].error)
+
+	def test_rounding_plug_guard_pb1_shortfall_skips_only_affected_individual(self):
+		"""Negative shortfall guard skips only the bad item in post_individual and posts the rest."""
+		bad_rsv, bad_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 311006, room_id=self.ROOM_1
+		)
+		good_rsv, good_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		bad_rsv.reload()
+		good_rsv.reload()
+		rcp = self._make_rcp([(bad_rsv, bad_folio), (good_rsv, good_folio)])
+		rows_by_reservation = {row.reservation_id: row.name for row in rcp.tobe_posted}
+		item_names = [
+			rows_by_reservation[bad_rsv.name],
+			rows_by_reservation[good_rsv.name],
+		]
+
 		with patch.object(
 			rcp_mod,
 			"compute_effective_rate_breakdown",
-			return_value=(self.TAX_21, 123968.0, self.TAX_21, 0.0, False),
+			side_effect=self._fake_compute_by_actual(
+				311006, (self.TAX_21, 123968.0, self.TAX_21, 0.0, False)
+			),
 		):
-			with self.assertRaises(frappe.ValidationError) as ctx:
-				post_individual_room_charges(rcp.name, json.dumps([rcp.tobe_posted[0].name]))
-			frappe.db.rollback()
+			result = post_individual_room_charges(rcp.name, json.dumps(item_names))
 
-		self.assertIn("exceeds maximum allowed {0} IDR".format(ROUNDING_PLUG_MAX_DIFFERENCE), str(ctx.exception))
-		self.assertEqual(len(self._folio_trxs(folio.name)), 0)
+		self.assertIn("<b>Skipped</b>", result)
+		self.assertIn(bad_rsv.name, result)
+		self.assertIn(
+			"exceeds maximum allowed {0} IDR".format(ROUNDING_PLUG_MAX_DIFFERENCE), result
+		)
+		self.assertEqual(len(self._folio_trxs(bad_folio.name)), 0)
+		good_trxs = self._folio_trxs(good_folio.name)
+		self.assertEqual(sum(t.amount for t in good_trxs), 450000.0)
+
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(rcp.already_posted[0].reservation_id, good_rsv.name)
+		self.assertEqual(len(rcp.tobe_posted), 1)
+		self.assertEqual(rcp.tobe_posted[0].reservation_id, bad_rsv.name)
+
+		errors = frappe.get_all(
+			"Error Log",
+			filters={"method": "Room Charge Rounding Plug Guard: {0}".format(bad_rsv.name)},
+			fields=["name", "error", "reference_name"],
+		)
+		self.assertEqual(len(errors), 1)
+		self.assertEqual(errors[0].reference_name, bad_rsv.name)
+		self.assertIn("123968", errors[0].error)
 
 	def test_rounding_plug_guard_boundary_10_allowed_11_rejected(self):
 		"""Boundary check: abs(difference) == 10 is allowed; abs(difference) == 11 raises ValidationError."""
@@ -726,11 +836,240 @@ class TestInnRoomChargePosting(unittest.TestCase):
 		self.assertEqual(rcp.already_posted[0].actual_room_rate_tax, self.TAX_ZERO_LAST)
 		self.assertEqual(rcp.already_posted[0].is_exclude_tax, 1)
 
-	def test_non_positive_nett_room_rate_rejected_cleanly(self):
-		"""If actual_room_rate <= breakfast rate, posting aborts with ValidationError instead of ValueError."""
-		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_BF, 50000)
+	def test_non_positive_nett_room_rate_skipped_cleanly_and_posts_rest(self):
+		"""Non-positive nett room rate skips only that reservation, logs Error Log, posts rest."""
+		bad_rsv, bad_folio = self._make_stay(
+			self.CH_OTA, self.RATE_BF, 50000, room_id=self.ROOM_1
+		)
+		good_rsv, good_folio = self._make_stay(
+			self.CH_OTA, self.RATE_RO, 450000, room_id=self.ROOM_2
+		)
+		bad_rsv.reload()
+		good_rsv.reload()
+		rcp = self._make_rcp([(bad_rsv, bad_folio), (good_rsv, good_folio)])
+		result = post_room_charges(
+			rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str)
+		)
+
+		self.assertIn("<b>Skipped</b>", result)
+		self.assertIn(bad_rsv.name, result)
+		self.assertIn("non-positive", result)
+		self.assertEqual(len(self._folio_trxs(bad_folio.name)), 0)
+		good_trxs = self._folio_trxs(good_folio.name)
+		self.assertEqual(sum(t.amount for t in good_trxs), 450000.0)
+
+		rcp.reload()
+		self.assertEqual(len(rcp.already_posted), 1)
+		self.assertEqual(rcp.already_posted[0].reservation_id, good_rsv.name)
+		self.assertEqual(len(rcp.tobe_posted), 1)
+		self.assertEqual(rcp.tobe_posted[0].reservation_id, bad_rsv.name)
+
+		errors = frappe.get_all(
+			"Error Log",
+			filters={"method": "Room Charge Posting Guard: {0}".format(bad_rsv.name)},
+			fields=["name", "error", "reference_name"],
+		)
+		self.assertEqual(len(errors), 1)
+		self.assertEqual(errors[0].reference_name, bad_rsv.name)
+		self.assertIn("non-positive", errors[0].error)
+
+	def test_batch_payload_replay_is_idempotent(self):
+		"""Replaying the same batch payload posts nothing twice (same reservation/room/audit date/type)."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp1 = self._make_rcp([(rsv, folio)])
+		payload = json.dumps([row.as_dict() for row in rcp1.tobe_posted], default=str)
+
+		post_room_charges(rcp1.name, payload)
+		trxs_after_first = self._folio_trxs(folio.name)
+		bundles_after_first = frappe.db.count("Inn Folio Transaction Bundle")
+		self.assertEqual(len(trxs_after_first), 3)
+		self.assertEqual(sum(t.amount for t in trxs_after_first), 450000.0)
+
+		# 1) Replay same payload against the same posting doc.
+		result = post_room_charges(rcp1.name, payload)
+		self.assertIn("<b>Skipped</b>", result)
+		self.assertIn("already posted", result)
+		self.assertEqual(len(self._folio_trxs(folio.name)), len(trxs_after_first))
+		self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), bundles_after_first)
+		rcp1.reload()
+		self.assertEqual(len(rcp1.already_posted), 1)
+		self.assertEqual(len(rcp1.tobe_posted), 0)
+
+		# 2) Replay through a fresh posting doc on the same audit date.
+		rcp2 = self._make_rcp([(rsv, folio)])
+		result2 = post_room_charges(
+			rcp2.name,
+			json.dumps([row.as_dict() for row in rcp2.tobe_posted], default=str),
+		)
+		self.assertIn("<b>Skipped</b>", result2)
+		self.assertIn("already posted", result2)
+		self.assertEqual(len(self._folio_trxs(folio.name)), len(trxs_after_first))
+		self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), bundles_after_first)
+		rcp2.reload()
+		self.assertEqual(len(rcp2.already_posted), 0)
+		self.assertEqual(len(rcp2.tobe_posted), 1)
+
+	def test_individual_replay_is_idempotent(self):
+		"""Replaying post_individual with already-posted names/keys posts nothing twice."""
+		rsv, folio = self._make_stay(self.CH_OTA, self.RATE_RO, 450000)
+		rcp1 = self._make_rcp([(rsv, folio)])
+		item_name = rcp1.tobe_posted[0].name
+
+		post_individual_room_charges(rcp1.name, json.dumps([item_name]))
+		trxs_after_first = self._folio_trxs(folio.name)
+		bundles_after_first = frappe.db.count("Inn Folio Transaction Bundle")
+
+		# Replay same name (to-be-posted row already removed).
+		result = post_individual_room_charges(rcp1.name, json.dumps([item_name]))
+		self.assertIn("<b>Skipped</b>", result)
+		self.assertEqual(len(self._folio_trxs(folio.name)), len(trxs_after_first))
+		self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), bundles_after_first)
+
+		# Replay via a new row/posting doc with the same key (row still exists but key matches).
+		rcp2 = self._make_rcp([(rsv, folio)])
+		result2 = post_individual_room_charges(
+			rcp2.name, json.dumps([rcp2.tobe_posted[0].name])
+		)
+		self.assertIn("<b>Skipped</b>", result2)
+		self.assertIn("already posted", result2)
+		self.assertEqual(len(self._folio_trxs(folio.name)), len(trxs_after_first))
+		self.assertEqual(frappe.db.count("Inn Folio Transaction Bundle"), bundles_after_first)
+		rcp2.reload()
+		self.assertEqual(len(rcp2.already_posted), 0)
+		self.assertEqual(len(rcp2.tobe_posted), 1)
+
+	def _simulate_normal_posted_rows(self, gross, breakdown, tax_accounts):
+		"""Simulate poster splits (incl. rounding plug) for a normal breakdown tuple."""
+		room_tax, nett_room, bf_tax, nett_bf = breakdown
+		rows = []
+		room_amount = float(int(nett_room))
+		rows.append(["Room Charge", room_amount, None])
+		accumulated = room_amount
+		room_tax_row_indexes = []
+		room_tb_id, room_tb_amount, _ = calculate_inn_tax_and_charges(nett_room, room_tax)
+		for index, row_name in enumerate(room_tb_id or []):
+			if not room_tb_amount[index]:
+				continue
+			rows.append(
+				["Room Charge Tax/Service", room_tb_amount[index], tax_accounts.get(row_name)]
+			)
+			room_tax_row_indexes.append(len(rows) - 1)
+			accumulated += room_tb_amount[index]
+
+		bf_amount = float(int(nett_bf))
+		if bf_amount > 0:
+			rows.append(["Breakfast Charge", bf_amount, None])
+			accumulated += bf_amount
+			bf_tb_id, bf_tb_amount, _ = calculate_inn_tax_and_charges(nett_bf, bf_tax)
+			for index, row_name in enumerate(bf_tb_id or []):
+				if not bf_tb_amount[index]:
+					continue
+				rows.append(
+					["Breakfast Charge Tax/Service", bf_tb_amount[index], tax_accounts.get(row_name)]
+				)
+				accumulated += bf_tb_amount[index]
+
+		difference = math.ceil(accumulated) - int(gross)
+		if difference > 0:
+			rows[0][1] -= float(difference)
+		elif difference < 0:
+			rounding_account = rcp_mod._get_rounding_tax_account(room_tax)
+			target = None
+			for row_index in room_tax_row_indexes:
+				if rows[row_index][2] == rounding_account:
+					target = row_index
+					break
+			self.assertIsNotNone(target)
+			rows[target][1] += float(abs(difference))
+		return [(row[0], row[1]) for row in rows]
+
+	def test_normal_stays_match_master_over_gross_grid(self):
+		"""Ordinary non-excluded stays must match master v1.2.6 to the rupiah over a gross grid."""
+		tax_accounts = {}
+		for tax_id in (self.TAX_21, self.TAX_10):
+			for row in frappe.get_all(
+				"Inn Tax Breakdown",
+				filters={"parent": tax_id},
+				fields=["name", "breakdown_account"],
+			):
+				tax_accounts[row.name] = row.breakdown_account
+
+		# The test settings exclude tax at/below maximum_payment_exclude=200,000;
+		# ordinary non-excluded OTA stays are grosses above that threshold.
+		grids = (
+			(self.RATE_RO, list(range(201000, 600001, 1000)) + [605000, 1000000]),
+			(self.RATE_BF, list(range(201000, 600001, 1000)) + [605000, 1000000]),
+		)
+		mismatches = 0
+		for room_rate_id, gross_values in grids:
+			for gross in gross_values:
+				master = get_actual_room_rate_breakdown(room_rate_id, gross)
+				new = compute_effective_rate_breakdown(
+					room_rate_id, gross, channel=None, apply_exclude_tax=True
+				)
+				if new[4] or new[:4] != master:
+					mismatches += 1
+					continue
+				new_rows = self._simulate_normal_posted_rows(gross, new[:4], tax_accounts)
+				master_rows = self._simulate_normal_posted_rows(gross, master, tax_accounts)
+				if new_rows != master_rows:
+					mismatches += 1
+		self.assertEqual(mismatches, 0)
+
+		# Explicit pinned master values for the two 2x10% examples flagged in review.
+		self.assertEqual(
+			self._simulate_normal_posted_rows(
+				450000,
+				compute_effective_rate_breakdown(self.RATE_RO, 450000)[:4],
+				tax_accounts,
+			),
+			[
+				("Room Charge", 371899.0),
+				("Room Charge Tax/Service", 37189.0),
+				("Room Charge Tax/Service", 40912.0),
+			],
+		)
+		self.assertEqual(
+			self._simulate_normal_posted_rows(
+				605000,
+				compute_effective_rate_breakdown(self.RATE_RO, 605000)[:4],
+				tax_accounts,
+			),
+			[
+				("Room Charge", 499999.0),
+				("Room Charge Tax/Service", 49999.0),
+				("Room Charge Tax/Service", 55002.0),
+			],
+		)
+		self.assertEqual(
+			self._simulate_normal_posted_rows(
+				450000,
+				compute_effective_rate_breakdown(self.RATE_BF, 450000)[:4],
+				tax_accounts,
+			),
+			[
+				("Room Charge", 305786.0),
+				("Room Charge Tax/Service", 30578.0),
+				("Room Charge Tax/Service", 33638.0),
+				("Breakfast Charge", 66115.0),
+				("Breakfast Charge Tax/Service", 6611.0),
+				("Breakfast Charge Tax/Service", 7272.0),
+			],
+		)
+
+	def test_flat_commission_channel_saves_and_posts(self):
+		"""Flat commission channels no longer fail on active Inn Reservation save/posting."""
+		rsv, folio = self._make_stay(self.CH_FLAT, self.RATE_RO, 450000)
+		self.assertEqual(rsv.actual_room_rate_tax, self.TAX_21)
+		self.assertEqual(rsv.nett_actual_room_rate, 351239.0)
+
 		rcp = self._make_rcp([(rsv, folio)])
-		with self.assertRaises(frappe.ValidationError):
-			post_room_charges(rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str))
-		frappe.db.rollback()
-		self.assertEqual(len(self._folio_trxs(folio.name)), 0)
+		post_room_charges(rcp.name, json.dumps([row.as_dict() for row in rcp.tobe_posted], default=str))
+
+		trxs = self._folio_trxs(folio.name)
+		self.assertEqual(sum(t.amount for t in trxs), 450000.0)
+		comm_rows = [t for t in trxs if t.transaction_type == self.TRX_COMM]
+		self.assertEqual(len(comm_rows), 1)
+		self.assertEqual(comm_rows[0].amount, 25000.0)
+		room_rc = [t for t in trxs if t.transaction_type == "Room Charge"][0]
+		self.assertEqual(room_rc.amount, 351239.0)
