@@ -6,7 +6,7 @@ from __future__ import unicode_literals
 import argparse
 import sys
 import frappe
-from frappe.utils import getdate
+from frappe.utils import get_datetime, getdate
 
 
 def plan_room_booking_repair(bookings_by_res, moves):
@@ -35,12 +35,17 @@ def plan_room_booking_repair(bookings_by_res, moves):
         if not move_date_raw:
             continue
         move_date = getdate(move_date_raw)
+        move_creation = get_datetime(move.get("creation")) if move.get("creation") else None
 
         res_bookings = bookings_by_res.get(res_id, [])
 
-        # Check old room bookings
+        # Check old room bookings (only segments that existed at or before the move;
+        # prevents an earlier A->B move from canceling/truncating a later B->A booking).
         for b in res_bookings:
             if b.get("room_id") == old_room and b.get("status") != "Canceled":
+                b_creation = get_datetime(b.get("creation")) if b.get("creation") else None
+                if move_creation and b_creation and b_creation > move_creation:
+                    continue
                 b_start = getdate(b.get("start"))
                 b_end = getdate(b.get("end"))
 
@@ -96,11 +101,17 @@ def plan_room_booking_repair(bookings_by_res, moves):
 
                     processed_bookings.add(b.get("name"))
 
-        # Check new room bookings (restore start date if backdated to reservation arrival)
+        # Check new room bookings (restore start date if backdated to reservation arrival).
+        # Only match bookings created at or after the move so a later B->A move cannot
+        # push an earlier A booking's start date forward (or past its end date).
         for b in res_bookings:
             if b.get("room_id") == new_room and b.get("status") != "Canceled":
+                b_creation = get_datetime(b.get("creation")) if b.get("creation") else None
+                if move_creation and b_creation and b_creation < move_creation:
+                    continue
                 b_start = getdate(b.get("start"))
-                if b_start < move_date:
+                b_end = getdate(b.get("end")) if b.get("end") else None
+                if b_start < move_date and (b_end is None or move_date <= b_end):
                     changes.append({
                         "name": b.get("name"),
                         "reservation_id": res_id,
