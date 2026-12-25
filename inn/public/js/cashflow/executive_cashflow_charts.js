@@ -355,6 +355,14 @@
 			: [];
 		const sisaValue = toNumberOrNull(recon.expected_sisa_saldo);
 		const available = toNumberOrNull(recon.total_cash_available);
+		// Without a valid opening anchor the denominator (total funds) is not
+		// meaningful. Fall back to an outflow-only breakdown labelled Total
+		// Pengeluaran instead of presenting the outflow subtotal as 100% of
+		// "TOTAL DANA" while the KPI cards show "—".
+		const missingOpening =
+			recon.has_opening_anchor === false ||
+			available === null ||
+			sisaValue === null;
 
 		const slices = [];
 		buckets.forEach((bucket, index) => {
@@ -372,7 +380,7 @@
 				});
 			}
 		});
-		if (sisaValue !== null && sisaValue > 0) {
+		if (!missingOpening && sisaValue !== null && sisaValue > 0) {
 			slices.push({
 				label: "Sisa Saldo",
 				bucket: "",
@@ -383,7 +391,12 @@
 		}
 
 		let denominator = slices.reduce((sum, slice) => sum + slice.amount, 0);
-		if (denominator <= 0 && available !== null && available > 0) {
+		if (
+			!missingOpening &&
+			denominator <= 0 &&
+			available !== null &&
+			available > 0
+		) {
 			denominator = available;
 		}
 		slices.forEach((slice) => {
@@ -404,7 +417,7 @@
 				isSisa: false,
 			};
 		});
-		if (sisaValue !== null && sisaValue >= 0) {
+		if (!missingOpening && sisaValue !== null && sisaValue >= 0) {
 			legend.push({
 				label: "Sisa Saldo",
 				bucket: "",
@@ -415,7 +428,7 @@
 			});
 		}
 
-		if (sisaValue !== null && sisaValue < 0) {
+		if (!missingOpening && sisaValue !== null && sisaValue < 0) {
 			legend.push({
 				label: "Sisa Saldo",
 				bucket: "",
@@ -427,15 +440,26 @@
 			});
 		}
 
-		const isDeficit = sisaValue !== null && sisaValue < 0;
+		const isDeficit = !missingOpening && sisaValue !== null && sisaValue < 0;
 		const displayTotal = denominator;
+		const showOutflowsOnly = missingOpening || isDeficit;
 
 		return {
 			slices,
 			legend,
 			denominator,
 			isDeficit,
-			label: isDeficit ? "TOTAL PENGELUARAN" : "TOTAL DANA",
+			missingOpening,
+			title: showOutflowsOnly
+				? "Pembagian Total Pengeluaran"
+				: "Pembagian TOTAL Dana",
+			subtitle: missingOpening
+				? "Saldo awal belum tersedia — persentase terhadap total dana tidak dapat dihitung; grafik menampilkan komposisi total pengeluaran."
+				: isDeficit
+				? "Pengeluaran melebihi dana tersedia; grafik menampilkan komposisi Total Pengeluaran."
+				: "Persentase setiap bucket dan sisa saldo terhadap total dana.",
+			chipText: missingOpening ? "—" : "100%",
+			label: showOutflowsOnly ? "TOTAL PENGELUARAN" : "TOTAL DANA",
 			total: displayTotal,
 		};
 	}
@@ -453,7 +477,7 @@
 
 		const parts = [];
 		parts.push(
-			`<svg class="ecf-donut-svg" viewBox="0 0 ${size} ${size}" width="100%" height="${size}" role="img" aria-label="Pembagian Total Dana" preserveAspectRatio="xMidYMid meet">`
+			`<svg class="ecf-donut-svg" viewBox="0 0 ${size} ${size}" width="100%" height="${size}" role="img" aria-label="${escapeHtml(model.title)}" preserveAspectRatio="xMidYMid meet">`
 		);
 		parts.push(
 			`<circle cx="${cx}" cy="${cy}" r="${radius}" fill="none" stroke="#E2E8F0" stroke-width="${strokeWidth}" />`

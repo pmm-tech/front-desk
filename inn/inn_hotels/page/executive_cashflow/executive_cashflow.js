@@ -178,6 +178,22 @@
 		return "error";
 	}
 
+	const GL_REPORT_ROLES = [
+		"Administrator",
+		"Accounts User",
+		"Accounts Manager",
+		"Auditor",
+	];
+
+	function canOpenGeneralLedger() {
+		// Match the roles allowed on the standard General Ledger report so
+		// users such as Hotel Manager do not get a permission dead end.
+		const roles =
+			(window.frappe && Array.isArray(frappe.user_roles) && frappe.user_roles) ||
+			[];
+		return roles.some((role) => GL_REPORT_ROLES.includes(role));
+	}
+
 	function callApi(method, args) {
 		return new Promise((resolve, reject) => {
 			jQuery
@@ -402,7 +418,7 @@
 					this.state.customError = message;
 					this.state.inlineError = message;
 					this.render();
-					frappe.show_alert({ message: message, indicator: "red" });
+					frappe.show_alert({ message: esc(message), indicator: "red" });
 				} else {
 					this.state.error = message;
 					this.state.errorKind = classifyError(error, message);
@@ -461,7 +477,7 @@
 					this.state.inlineError = message;
 					this.state.customError = message;
 					this.render();
-					frappe.show_alert({ message: message, indicator: "red" });
+					frappe.show_alert({ message: esc(message), indicator: "red" });
 				} else {
 					this.state.error = message;
 					this.state.errorKind = classifyError(error, message);
@@ -634,7 +650,11 @@
 			const company = (payload && payload.company) || "";
 			const currency = (payload && payload.currency) || "IDR";
 			const period = payload && payload.period;
-			const periodText = period ? formatPeriodText(period) : "Memuat periode…";
+			const periodText = period
+				? formatPeriodText(period)
+				: this.state.loading
+				? "Memuat periode…"
+				: "—";
 			const metaParts = [];
 			if (company) metaParts.push(esc(company));
 			if (currency) metaParts.push(esc(currency));
@@ -922,14 +942,17 @@
 			<section class="ecf-card ecf-donut-card" aria-labelledby="ecf-donut-title">
 				<div class="ecf-card-head">
 					<div>
-						<h2 class="ecf-card-title" id="ecf-donut-title">Pembagian TOTAL Dana</h2>
-						<p class="ecf-card-sub">${
-							model.isDeficit
-								? "Pengeluaran melebihi dana tersedia; grafik menampilkan komposisi Total Pengeluaran."
-								: "Persentase setiap bucket dan sisa saldo terhadap total dana."
-						}</p>
+						<h2 class="ecf-card-title" id="ecf-donut-title">${esc(
+							model.title || "Pembagian TOTAL Dana"
+						)}</h2>
+						<p class="ecf-card-sub">${esc(
+							model.subtitle ||
+								"Persentase setiap bucket dan sisa saldo terhadap total dana."
+						)}</p>
 					</div>
-					<span class="ecf-chip">${esc(fmtPct(100))}</span>
+					<span class="ecf-chip">${esc(
+						model.chipText || fmtPct(100)
+					)}</span>
 				</div>
 				<div class="ecf-donut-body">
 					<div class="ecf-donut-wrap" id="ecf-donut-chart"></div>
@@ -1194,7 +1217,7 @@
 
 		createDialog(title) {
 			const dialog = new frappe.ui.Dialog({
-				title: title,
+				title: esc(title),
 				size: "extra-large",
 				fields: [{ fieldtype: "HTML", fieldname: "drilldown_body" }],
 				primary_action_label: __("Tutup"),
@@ -1286,17 +1309,23 @@
 			const totalAmount = num(bucket.total_amount);
 			const fromDate = period.from_date || "";
 			const toDate = period.to_date || "";
+			const canOpenGl = canOpenGeneralLedger();
 
 			const glRows = glAccounts
 				.map((item) => {
 					const account = item.account || "";
-					const url = this.glReportUrl(company, fromDate, toDate, account);
+					const accountLabel = esc(
+						item.account_name || account || "GL Account"
+					);
+					const accountCell = canOpenGl
+						? `<a href="${esc(
+								this.glReportUrl(company, fromDate, toDate, account)
+						  )}" target="_blank" rel="noopener">${accountLabel}</a>`
+						: `<span class="ecf-dialog-account-name">${accountLabel}</span>`;
 					return `<tr>
-						<td><span class="ecf-badge ecf-badge-gl">GL</span>&nbsp; <a href="${esc(
-							url
-						)}" target="_blank" rel="noopener">${esc(
-							item.account_name || account || "GL Account"
-						)}</a><div class="ecf-dialog-notes">${esc(account)}</div></td>
+						<td><span class="ecf-badge ecf-badge-gl">GL</span>&nbsp; ${accountCell}<div class="ecf-dialog-notes">${esc(
+							account
+						)}</div></td>
 						<td class="is-num">${esc(fmt(item.amount))}</td>
 					</tr>`;
 				})
@@ -1330,11 +1359,15 @@
 					<span class="ecf-dialog-period">${esc(
 						formatPeriodText(period)
 					)} &middot; ${esc(company)}</span>
-					<a class="ecf-dialog-link" href="${esc(
-						this.glReportUrl(company, fromDate, toDate, "")
-					)}" target="_blank" rel="noopener">Buka General Ledger ${esc(
-				formatPeriodText(period)
-			)} &rarr;</a>
+					${
+						canOpenGl
+							? `<a class="ecf-dialog-link" href="${esc(
+									this.glReportUrl(company, fromDate, toDate, "")
+							  )}" target="_blank" rel="noopener">Buka General Ledger ${esc(
+									formatPeriodText(period)
+							  )} &rarr;</a>`
+							: `<span class="ecf-dialog-notes">General Ledger hanya tersedia untuk peran dengan akses laporan.</span>`
+					}
 				</div>
 				<div class="ecf-dialog-stats">
 					<div class="ecf-dialog-stat"><div class="ecf-dialog-stat-label">Total Bucket</div><div class="ecf-dialog-stat-value">${esc(
@@ -1378,7 +1411,11 @@
 				fmt(manualAmount)
 			)} = Total Bucket ${esc(
 				fmt(totalAmount)
-			)}. Klik nama akun untuk membuka General Ledger dengan filter akun dan tanggal periode ini; klik nama period entry untuk membuka dokumen manualnya.</p>
+			)}. ${
+				canOpenGl
+					? "Klik nama akun untuk membuka General Ledger dengan filter akun dan tanggal periode ini; klik nama period entry untuk membuka dokumen manualnya."
+					: "Nama akun ditampilkan tanpa link karena peran Anda tidak memiliki akses ke laporan General Ledger; klik nama period entry untuk membuka dokumen manualnya."
+			}</p>
 			</div>`;
 		}
 
