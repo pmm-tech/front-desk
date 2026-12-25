@@ -14,8 +14,11 @@ The canonical Phase 3 JSON contract (fields, types, units, provisional and
 variance flags) lives in ``docs/cashflow_dashboard_api.md``.
 """
 
+import re
+
 import frappe
 from frappe import _
+from frappe.utils.pdf import get_pdf
 
 from inn.inn_hotels.cashflow.inflows import get_unpaid_and_city_ledger_by_channel
 from inn.inn_hotels.cashflow.periods import validate_month_aligned_range
@@ -25,6 +28,7 @@ from inn.inn_hotels.cashflow.summary import (
 	get_period_payload,
 	resolve_company,
 )
+from inn.inn_hotels.cashflow.svg_renderer import build_export_view
 from inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings import (
 	ensure_cashflow_permission,
 )
@@ -63,6 +67,55 @@ def get_summary(from_date=None, to_date=None, company=None):
 	ensure_cashflow_permission()
 	_validate_company_arg(company)
 	return build_cashflow_summary(from_date=from_date, to_date=to_date, company=company)
+
+
+@frappe.whitelist()
+def export_pdf(from_date=None, to_date=None, company=None):
+	"""Render the Executive Cashflow snapshot as a single-page A4 PDF.
+
+	The HTML template is 100% self-contained (inline CSS + inline SVG) so
+	``wkhtmltopdf`` makes zero external asset requests inside front-desk-docker.
+	"""
+	ensure_cashflow_permission()
+	_validate_company_arg(company)
+
+	payload = build_cashflow_summary(
+		from_date=from_date, to_date=to_date, company=company
+	)
+	context = build_export_view(payload)
+	html = frappe.render_template(
+		"templates/cashflow/executive_cashflow_pdf.html", context
+	)
+	pdf = get_pdf(
+		html,
+		options={
+			"page-size": "A4",
+			"orientation": "Portrait",
+			"margin-top": "0mm",
+			"margin-right": "0mm",
+			"margin-bottom": "0mm",
+			"margin-left": "0mm",
+			"encoding": "UTF-8",
+			"load-error-handling": "ignore",
+			"load-media-error-handling": "ignore",
+		},
+	)
+
+	period = payload.get("period") or {}
+	base = "_".join(
+		part
+		for part in (
+			payload.get("company") or "Daily-Inn",
+			"Executive-Cashflow",
+			period.get("from_date") or "",
+			period.get("to_date") or "",
+		)
+		if part
+	)
+	safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-") or "Executive-Cashflow"
+	frappe.local.response.filename = f"{safe_name}.pdf"
+	frappe.local.response.filecontent = pdf
+	frappe.local.response.type = "pdf"
 
 
 @frappe.whitelist()

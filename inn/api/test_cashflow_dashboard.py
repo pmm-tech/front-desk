@@ -2,11 +2,13 @@
 # For license information, please see license.txt
 """Tests for the role-gated Executive Cashflow JSON API (Task 5)."""
 
+from io import BytesIO
 import unittest
 
 import frappe
+from pypdf import PdfReader
 
-from inn.api.cashflow_dashboard import get_drilldown, get_summary
+from inn.api.cashflow_dashboard import export_pdf, get_drilldown, get_summary
 from inn.inn_hotels.cashflow.test_engine import (
 	_add_folio_transaction,
 	_cleanup_stale_test_data,
@@ -17,6 +19,7 @@ from inn.inn_hotels.cashflow.test_engine import (
 	_make_folio,
 	_period_entry,
 )
+from inn.inn_hotels.cashflow.svg_renderer import build_export_view
 from inn.inn_hotels.doctype.inn_cashflow_bucket.test_inn_cashflow_bucket import (
 	_ensure_company,
 	_ensure_test_user,
@@ -226,6 +229,16 @@ class TestCashflowDashboardApi(unittest.TestCase):
 		frappe.set_user("Administrator")
 		_restore_settings(self._settings_snapshot)
 		frappe.db.commit()
+
+	def _run_export_pdf(self, **kwargs):
+		saved_response = getattr(frappe.local, "response", None)
+		frappe.local.response = frappe._dict()
+		try:
+			export_pdf(**kwargs)
+			response = frappe.local.response
+			return response.type, response.filename, response.filecontent
+		finally:
+			frappe.local.response = saved_response
 
 	def test_default_closed_ytd_summary_arithmetic_and_schema(self):
 		payload = get_summary()
@@ -457,6 +470,83 @@ class TestCashflowDashboardApi(unittest.TestCase):
 		self.assertEqual(totals["city_ledger_and_unpaid"], 900_000)
 		self.assertEqual(totals["gross_revenue"], 1_250_000)
 		self.assertEqual(totals["front_desk_cash_collected"], 250_000)
+
+	def test_export_pdf_returns_single_page_pdf_and_self_contained_template(self):
+		response_type, filename, pdf_bytes = self._run_export_pdf(
+			from_date="2029-01-01", to_date="2029-03-31", company=self.company
+		)
+		self.assertEqual(response_type, "pdf")
+		self.assertTrue(filename.endswith(".pdf"))
+		self.assertNotIn(" ", filename)
+		self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+		self.assertGreater(len(pdf_bytes), 1500)
+
+		reader = PdfReader(BytesIO(pdf_bytes))
+		self.assertEqual(len(reader.pages), 1)
+		mediabox = reader.pages[0].mediabox
+		self.assertAlmostEqual(float(mediabox.width), 595.28, delta=2.0)
+		self.assertAlmostEqual(float(mediabox.height), 841.89, delta=2.0)
+		text = reader.pages[0].extract_text() or ""
+		self.assertIn("SISA SALDO", text)
+		self.assertIn("Ringkasan", text)
+
+		payload = get_summary(
+			from_date="2029-01-01", to_date="2029-03-31", company=self.company
+		)
+		html = frappe.render_template(
+			"templates/cashflow/executive_cashflow_pdf.html",
+			build_export_view(payload),
+		)
+		self.assertIn("<svg", html)
+		self.assertIn("Alur Dana", html)
+		self.assertNotIn("<script", html)
+		self.assertNotIn("<link", html)
+		self.assertNotIn("http", html.replace("http://www.w3.org/2000/svg", ""))
+		self.assertNotIn("url(", html)
+
+	def test_export_pdf_role_guard_and_argument_validation(self):
+		frappe.set_user(self.res_user)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				export_pdf(
+					from_date="2029-01-01", to_date="2029-01-31", company=self.company
+				)
+		finally:
+			frappe.set_user("Administrator")
+
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(company=123)
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(
+				from_date="2029-01-01", to_date="2029-01-31", company="_No Such Cashflow Company"
+			)
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(from_date="2029-01-01", to_date=None, company=self.company)
+		with self.assertRaises(frappe.ValidationError):
+			export_pdf(
+				from_date="2029-01-15", to_date="2029-01-20", company=self.company
+			)
+
+		frappe.set_user(self.am_user)
+		try:
+			response_type, filename, pdf_bytes = self._run_export_pdf(
+				from_date="2029-01-01", to_date="2029-01-31", company=self.company
+			)
+			self.assertEqual(response_type, "pdf")
+			self.assertTrue(filename.endswith(".pdf"))
+			self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+		finally:
+			frappe.set_user("Administrator")
+
+		frappe.set_user(self.hm_user)
+		try:
+			response_type, _, pdf_bytes = self._run_export_pdf(
+				from_date="2029-02-01", to_date="2029-02-28", company=self.company
+			)
+			self.assertEqual(response_type, "pdf")
+			self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+		finally:
+			frappe.set_user("Administrator")
 
 	def test_role_guard_allows_managers_and_blocks_reservation_users(self):
 		frappe.set_user(self.am_user)
