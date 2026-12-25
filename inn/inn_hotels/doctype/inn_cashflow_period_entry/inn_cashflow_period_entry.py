@@ -3,32 +3,57 @@
 
 import calendar
 from datetime import date
+import math
+import re
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
 from frappe.utils import add_days, cint, flt, getdate
 
-ALLOWED_CASHFLOW_ROLES = frozenset({"System Manager", "Hotel Manager", "Accounts Manager"})
+from inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings import (
+	ALLOWED_CASHFLOW_ROLES,
+	ensure_cashflow_permission,
+)
+
 VALID_DIRECTIONS = frozenset({"Inflow", "Outflow"})
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 
-def _ensure_cashflow_permission():
-	if frappe.session.user == "Administrator":
-		return
-	user_roles = set(frappe.get_roles(frappe.session.user))
-	if not (user_roles & ALLOWED_CASHFLOW_ROLES):
-		frappe.throw(
-			_("You do not have permission to access Executive Cashflow Period Entry data."),
-			frappe.PermissionError,
-		)
+def _parse_month(month):
+	"""Parse month into an integer 1..12; accepts int, zero-padded strings ('09'), and whole floats (9.0)."""
+	if isinstance(month, bool) or month is None:
+		frappe.throw(_("Month must be an integer between 1 and 12 (got {0}).").format(month))
+
+	if isinstance(month, int):
+		month_int = month
+	elif isinstance(month, float):
+		if not math.isfinite(month) or not month.is_integer():
+			frappe.throw(_("Month must be an integer between 1 and 12 (got {0}).").format(month))
+		month_int = int(month)
+	else:
+		raw = str(month).strip()
+		if not raw:
+			frappe.throw(_("Month must be an integer between 1 and 12 (got {0}).").format(month))
+		try:
+			if _INT_STR_RE.match(raw):
+				month_int = int(raw, 10)
+			else:
+				fval = float(raw)
+				if not math.isfinite(fval) or not fval.is_integer():
+					raise ValueError
+				month_int = int(fval)
+		except ValueError:
+			frappe.throw(_("Month must be an integer between 1 and 12 (got {0}).").format(month))
+
+	if month_int < 1 or month_int > 12:
+		frappe.throw(_("Month must be an integer between 1 and 12 (got {0}).").format(month))
+	return month_int
 
 
 def derive_period_dates(fiscal_year, month):
 	"""Return (period_start, period_end) as date objects for (fiscal_year, month 1..12)."""
-	month_int = cint(month)
-	if month_int < 1 or month_int > 12 or str(month_int) != str(month).strip():
-		frappe.throw(_("Month must be an integer between 1 and 12 (got {0}).").format(month))
+	month_int = _parse_month(month)
 
 	if not fiscal_year:
 		frappe.throw(_("Fiscal Year is required to derive period dates."))
@@ -86,7 +111,7 @@ def get_previous_closed_period(company, period_start, exclude_name=None):
 
 
 def get_accrued_gl_amount(company, account, period_start, period_end):
-	"""Return net accrued credit (SUM(credit - debit)) from GL Entry for a liability account."""
+	"""Return net accrued credit (SUM(credit - debit)) from non-opening GL Entries for a liability account."""
 	if not company or not account or not period_start or not period_end:
 		return 0.0
 
@@ -111,6 +136,7 @@ def get_accrued_gl_amount(company, account, period_start, period_end):
 			FROM `tabGL Entry` gle
 			INNER JOIN `tabAccount` acc ON acc.name = gle.account
 			WHERE gle.is_cancelled = 0
+			  AND IFNULL(gle.is_opening, 'No') = 'No'
 			  AND gle.company = %(company)s
 			  AND acc.company = %(acc_company)s
 			  AND acc.lft >= %(lft)s
@@ -127,6 +153,7 @@ def get_accrued_gl_amount(company, account, period_start, period_end):
 			SELECT COALESCE(SUM(credit - debit), 0) AS net_credit
 			FROM `tabGL Entry`
 			WHERE is_cancelled = 0
+			  AND IFNULL(is_opening, 'No') = 'No'
 			  AND company = %(company)s
 			  AND account = %(account)s
 			  AND posting_date BETWEEN %(period_start)s AND %(period_end)s
@@ -153,7 +180,7 @@ def get_accrued_references(company, period_start, period_end):
 @frappe.whitelist()
 def get_period_defaults(company, fiscal_year, month, exclude_name=None):
 	"""Return derived period dates, auto-carried opening balance, and GL accrued references."""
-	_ensure_cashflow_permission()
+	ensure_cashflow_permission()
 
 	period_start, period_end = derive_period_dates(fiscal_year, month)
 	prev = get_previous_closed_period(company, period_start, exclude_name=exclude_name)
@@ -172,7 +199,8 @@ def get_period_defaults(company, fiscal_year, month, exclude_name=None):
 class InnCashflowPeriodEntry(Document):
 	def autoname(self):
 		abbr = frappe.get_cached_value("Company", self.company, "abbr") or self.company
-		self.name = f"CF-{abbr}-{self.fiscal_year}-{cint(self.month):02d}"
+		month_int = _parse_month(self.month)
+		self.name = f"CF-{abbr}-{self.fiscal_year}-{month_int:02d}"
 
 	def before_validate(self):
 		self.set_period_dates()
@@ -180,12 +208,14 @@ class InnCashflowPeriodEntry(Document):
 		self.populate_accrued_references()
 
 	def validate(self):
+		self.validate_immutable_period_key()
 		self.validate_period_uniqueness()
 		self.validate_manual_lines()
 
 	def set_period_dates(self):
-		period_start, period_end = derive_period_dates(self.fiscal_year, self.month)
-		self.month = cint(self.month)
+		month_int = _parse_month(self.month)
+		period_start, period_end = derive_period_dates(self.fiscal_year, month_int)
+		self.month = month_int
 		self.period_start = period_start
 		self.period_end = period_end
 
@@ -202,6 +232,29 @@ class InnCashflowPeriodEntry(Document):
 		refs = get_accrued_references(self.company, self.period_start, self.period_end)
 		self.accrued_pb1_reference = refs["accrued_pb1_reference"]
 		self.accrued_service_charge_reference = refs["accrued_service_charge_reference"]
+
+	def validate_immutable_period_key(self):
+		if self.is_new() or self.flags.in_insert or not self.name:
+			return
+		prev = frappe.db.get_value(
+			"Inn Cashflow Period Entry",
+			self.name,
+			["company", "fiscal_year", "month"],
+			as_dict=True,
+		)
+		if not prev:
+			return
+		if (
+			prev.company != self.company
+			or prev.fiscal_year != self.fiscal_year
+			or cint(prev.month) != cint(self.month)
+		):
+			frappe.throw(
+				_(
+					"Company, Fiscal Year, and Month cannot be modified after creation. "
+					"Create a new Inn Cashflow Period Entry for the target period instead."
+				)
+			)
 
 	def validate_period_uniqueness(self):
 		filters = {
@@ -229,6 +282,12 @@ class InnCashflowPeriodEntry(Document):
 			if row.direction not in VALID_DIRECTIONS:
 				frappe.throw(
 					_("Row {0}: Direction must be either Inflow or Outflow.").format(row.idx)
+				)
+			if row.direction == "Outflow" and not row.bucket:
+				frappe.throw(
+					_("Row {0} ({1}): Bucket is required for Outflow manual lines.").format(
+						row.idx, frappe.bold(row.category_label or "")
+					)
 				)
 			if flt(row.amount) <= 0:
 				frappe.throw(

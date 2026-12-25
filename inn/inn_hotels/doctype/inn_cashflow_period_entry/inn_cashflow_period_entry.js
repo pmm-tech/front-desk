@@ -1,8 +1,25 @@
 // Copyright (c) 2026, PMM and contributors
 // For license information, please see license.txt
 
+function set_opening_autofill(frm, value, is_autofilled) {
+	frm._setting_opening_autofill = true;
+	const done = function () {
+		frm._setting_opening_autofill = false;
+		frm._opening_autofilled = is_autofilled;
+	};
+	const res = frm.set_value("opening_bank_cash", value);
+	if (res && typeof res.then === "function") {
+		res.then(done, done);
+	} else {
+		done();
+	}
+}
+
 function fetch_period_defaults(frm, overwrite_opening) {
 	if (!frm.doc.company || !frm.doc.fiscal_year || !frm.doc.month) {
+		if (overwrite_opening && frm._opening_autofilled) {
+			set_opening_autofill(frm, null, false);
+		}
 		return;
 	}
 	const month_int = cint(frm.doc.month);
@@ -28,8 +45,16 @@ function fetch_period_defaults(frm, overwrite_opening) {
 			frm.set_value("accrued_pb1_reference", data.accrued_pb1_reference);
 			frm.set_value("accrued_service_charge_reference", data.accrued_service_charge_reference);
 
-			if (overwrite_opening && data.opening_bank_cash !== null && data.opening_bank_cash !== undefined) {
-				frm.set_value("opening_bank_cash", data.opening_bank_cash);
+			if (!overwrite_opening) {
+				return;
+			}
+
+			const has_prior_closed =
+				data.opening_bank_cash !== null && data.opening_bank_cash !== undefined;
+			const can_autofill = !frm._opening_manually_edited;
+
+			if (has_prior_closed && can_autofill) {
+				set_opening_autofill(frm, data.opening_bank_cash, true);
 				if (data.previous_period_entry) {
 					frappe.show_alert({
 						message: __("Opening Bank & Cash carried from closed period {0}.", [
@@ -38,6 +63,9 @@ function fetch_period_defaults(frm, overwrite_opening) {
 						indicator: "blue",
 					});
 				}
+			} else if (!has_prior_closed && frm._opening_autofilled) {
+				// Clear previously auto-carried balance when switching to a period with no prior Closed entry
+				set_opening_autofill(frm, null, false);
 			}
 		},
 	});
@@ -45,6 +73,11 @@ function fetch_period_defaults(frm, overwrite_opening) {
 
 frappe.ui.form.on("Inn Cashflow Period Entry", {
 	setup: function (frm) {
+		frm.set_query("fiscal_year", function () {
+			return {
+				query: "inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings.search_cashflow_fiscal_years",
+			};
+		});
 		frm.set_query("bucket", "manual_lines", function () {
 			const filters = { is_active: 1 };
 			if (frm.doc.company) {
@@ -55,6 +88,9 @@ frappe.ui.form.on("Inn Cashflow Period Entry", {
 	},
 
 	onload: function (frm) {
+		frm._opening_autofilled = false;
+		frm._opening_manually_edited = false;
+		frm._setting_opening_autofill = false;
 		if (frm.is_new() && !frm.doc.company) {
 			frappe.db
 				.get_single_value("Inn Cashflow Settings", "default_company")
@@ -72,6 +108,13 @@ frappe.ui.form.on("Inn Cashflow Period Entry", {
 			frm.add_custom_button(__("Refresh Accrued References"), function () {
 				fetch_period_defaults(frm, false);
 			});
+		}
+	},
+
+	opening_bank_cash: function (frm) {
+		if (!frm._setting_opening_autofill) {
+			frm._opening_autofilled = false;
+			frm._opening_manually_edited = true;
 		}
 	},
 

@@ -4,7 +4,100 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import flt
+from frappe.utils import cint, flt
+
+ALLOWED_CASHFLOW_ROLES = frozenset({"System Manager", "Hotel Manager", "Accounts Manager"})
+
+
+def ensure_cashflow_permission():
+	"""Raise PermissionError unless current user is Administrator or holds an allowed Cashflow role."""
+	if frappe.session.user == "Administrator":
+		return
+	user_roles = set(frappe.get_roles(frappe.session.user))
+	if not (user_roles & ALLOWED_CASHFLOW_ROLES):
+		frappe.throw(
+			_("You do not have permission to access Executive Cashflow data."),
+			frappe.PermissionError,
+		)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def search_cashflow_accounts(doctype, txt, searchfield, start, page_len, filters):
+	"""Role-gated Account link search so Hotel Manager users without Accounting roles can configure Cashflow."""
+	ensure_cashflow_permission()
+	filters = filters or {}
+	company = filters.get("company") if isinstance(filters, dict) else None
+
+	conditions = ["disabled = 0"]
+	params = {
+		"txt": f"%{txt or ''}%",
+		"start": cint(start),
+		"page_len": cint(page_len) or 20,
+	}
+	if company:
+		conditions.append("company = %(company)s")
+		params["company"] = company
+	conditions.append(
+		"(name LIKE %(txt)s OR account_name LIKE %(txt)s OR IFNULL(account_number, '') LIKE %(txt)s)"
+	)
+
+	return frappe.db.sql(
+		f"""
+		SELECT name, account_name, company
+		FROM `tabAccount`
+		WHERE {' AND '.join(conditions)}
+		ORDER BY IFNULL(account_number, name) ASC, name ASC
+		LIMIT %(page_len)s OFFSET %(start)s
+		""",
+		params,
+	)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def search_cashflow_modes_of_payment(doctype, txt, searchfield, start, page_len, filters):
+	"""Role-gated Mode of Payment link search for Executive Cashflow settings."""
+	ensure_cashflow_permission()
+	params = {
+		"txt": f"%{txt or ''}%",
+		"start": cint(start),
+		"page_len": cint(page_len) or 20,
+	}
+	return frappe.db.sql(
+		"""
+		SELECT name, type
+		FROM `tabMode of Payment`
+		WHERE enabled = 1
+		  AND name LIKE %(txt)s
+		ORDER BY name ASC
+		LIMIT %(page_len)s OFFSET %(start)s
+		""",
+		params,
+	)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def search_cashflow_fiscal_years(doctype, txt, searchfield, start, page_len, filters):
+	"""Role-gated Fiscal Year link search for Executive Cashflow Period Entries."""
+	ensure_cashflow_permission()
+	params = {
+		"txt": f"%{txt or ''}%",
+		"start": cint(start),
+		"page_len": cint(page_len) or 20,
+	}
+	return frappe.db.sql(
+		"""
+		SELECT name, year_start_date, year_end_date
+		FROM `tabFiscal Year`
+		WHERE disabled = 0
+		  AND name LIKE %(txt)s
+		ORDER BY year_start_date DESC, name DESC
+		LIMIT %(page_len)s OFFSET %(start)s
+		""",
+		params,
+	)
 
 
 class InnCashflowSettings(Document):

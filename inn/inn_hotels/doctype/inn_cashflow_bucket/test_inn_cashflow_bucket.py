@@ -1,10 +1,17 @@
 # Copyright (c) 2026, PMM and contributors
 # For license information, please see license.txt
-"""Tests for Inn Cashflow Bucket and Inn Cashflow Settings DocTypes."""
+"""Tests for Inn Cashflow Bucket, Inn Cashflow Settings, and role-gated link search."""
 
 import unittest
 
 import frappe
+from frappe.desk.search import search_link
+
+from inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings import (
+	search_cashflow_accounts,
+	search_cashflow_fiscal_years,
+	search_cashflow_modes_of_payment,
+)
 
 ALLOWED_ROLES = {"System Manager", "Hotel Manager", "Accounts Manager"}
 
@@ -37,46 +44,43 @@ def _ensure_test_user(email, role_name):
 	return email
 
 
-def _ensure_company_and_accounts():
-	company = (
-		frappe.db.get_single_value("Global Defaults", "default_company")
-		or frappe.db.get_value("Company", {}, "name")
-	)
-	if not company:
-		if not frappe.db.exists("Warehouse Type", "Transit"):
-			frappe.get_doc({"doctype": "Warehouse Type", "name": "Transit"}).insert(
-				ignore_permissions=True
-			)
-		doc = frappe.get_doc(
-			{
-				"doctype": "Company",
-				"company_name": "_Test Cashflow Hotel",
-				"abbr": "TCH",
-				"default_currency": "IDR",
-				"country": "Indonesia",
-			}
+def _ensure_company(company_name, abbr):
+	if frappe.db.exists("Company", company_name):
+		return company_name
+	if not frappe.db.exists("Warehouse Type", "Transit"):
+		frappe.get_doc({"doctype": "Warehouse Type", "name": "Transit"}).insert(
+			ignore_permissions=True
 		)
-		doc.insert(ignore_permissions=True)
-		company = doc.name
-
-	abbr = frappe.db.get_value("Company", company, "abbr")
-	accounts = frappe.get_all(
-		"Account",
-		filters={"company": company, "is_group": 0, "root_type": "Expense"},
-		pluck="name",
-		limit=4,
+	doc = frappe.get_doc(
+		{
+			"doctype": "Company",
+			"company_name": company_name,
+			"abbr": abbr,
+			"default_currency": "IDR",
+			"country": "Indonesia",
+		}
 	)
-	if len(accounts) < 3:
-		parent_expense = frappe.db.get_value(
+	doc.insert(ignore_permissions=True)
+	return doc.name
+
+
+def _ensure_expense_account(company, account_name, parent_account=None, is_group=0):
+	abbr = frappe.db.get_value("Company", company, "abbr")
+	full_name = f"{account_name} - {abbr}"
+	if frappe.db.exists("Account", full_name):
+		return full_name
+
+	if not parent_account:
+		parent_account = frappe.db.get_value(
 			"Account",
 			{"company": company, "is_group": 1, "root_type": "Expense"},
 			"name",
 		)
-		if not parent_expense:
+		if not parent_account:
 			root = frappe.get_doc(
 				{
 					"doctype": "Account",
-					"account_name": "_Test CF Expenses",
+					"account_name": "_Test CF Expenses Root",
 					"company": company,
 					"is_group": 1,
 					"root_type": "Expense",
@@ -84,25 +88,42 @@ def _ensure_company_and_accounts():
 				}
 			)
 			root.insert(ignore_permissions=True)
-			parent_expense = root.name
+			parent_account = root.name
 
-		for idx in range(1, 4):
-			acc_name = f"_Test CF Expense {idx} - {abbr}"
-			if not frappe.db.exists("Account", acc_name):
-				frappe.get_doc(
-					{
-						"doctype": "Account",
-						"account_name": f"_Test CF Expense {idx}",
-						"parent_account": parent_expense,
-						"company": company,
-						"is_group": 0,
-						"root_type": "Expense",
-						"report_type": "Profit and Loss",
-					}
-				).insert(ignore_permissions=True)
-		accounts = [f"_Test CF Expense {idx} - {abbr}" for idx in range(1, 4)]
+	doc = frappe.get_doc(
+		{
+			"doctype": "Account",
+			"account_name": account_name,
+			"parent_account": parent_account,
+			"company": company,
+			"is_group": is_group,
+			"root_type": "Expense",
+			"report_type": "Profit and Loss",
+		}
+	)
+	doc.insert(ignore_permissions=True)
+	return doc.name
 
-	return company, accounts[:3]
+
+def _ensure_company_and_accounts():
+	company = (
+		frappe.db.get_single_value("Global Defaults", "default_company")
+		or frappe.db.get_value("Company", {"name": ["!=", "_Test Cashflow Hotel 2"]}, "name")
+	)
+	if not company:
+		company = _ensure_company("_Test Cashflow Hotel", "TCH")
+
+	accounts = [
+		_ensure_expense_account(company, f"_Test CF Expense {idx}")
+		for idx in range(1, 4)
+	]
+	return company, accounts
+
+
+def _ensure_second_company_and_account():
+	company2 = _ensure_company("_Test Cashflow Hotel 2", "TCH2")
+	exp2 = _ensure_expense_account(company2, "_Test CF Hotel2 Expense")
+	return company2, exp2
 
 
 def _ensure_mode_of_payment(name):
@@ -117,14 +138,75 @@ def _ensure_mode_of_payment(name):
 	return name
 
 
+def _snapshot_settings():
+	settings = frappe.get_single("Inn Cashflow Settings")
+	return {
+		"hotel_title": settings.hotel_title,
+		"hotel_subtitle": settings.hotel_subtitle,
+		"default_company": settings.default_company,
+		"reconciliation_tolerance": settings.reconciliation_tolerance,
+		"pb1_reference_account": settings.pb1_reference_account,
+		"service_charge_reference_account": settings.service_charge_reference_account,
+		"non_cash_modes": [
+			{"mode_of_payment": r.mode_of_payment, "classification": r.classification}
+			for r in (settings.get("non_cash_modes") or [])
+		],
+	}
+
+
+def _restore_settings(snapshot):
+	settings = frappe.get_single("Inn Cashflow Settings")
+	settings.hotel_title = snapshot["hotel_title"]
+	settings.hotel_subtitle = snapshot["hotel_subtitle"]
+	settings.default_company = snapshot["default_company"]
+	settings.reconciliation_tolerance = snapshot["reconciliation_tolerance"]
+	settings.pb1_reference_account = snapshot["pb1_reference_account"]
+	settings.service_charge_reference_account = snapshot["service_charge_reference_account"]
+	settings.non_cash_modes = []
+	for row in snapshot["non_cash_modes"]:
+		settings.append("non_cash_modes", row)
+	settings.save(ignore_permissions=True)
+
+
 class TestInnCashflowBucket(unittest.TestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
 		frappe.set_user("Administrator")
 		cls.company, cls.accounts = _ensure_company_and_accounts()
+		cls.company2, cls.company2_account = _ensure_second_company_and_account()
+
+		# Create nested expense tree for group/child overlap tests
+		cls.parent_group = _ensure_expense_account(cls.company, "_Test CF Parent Group", is_group=1)
+		cls.child_leaf_1 = _ensure_expense_account(
+			cls.company, "_Test CF Child Leaf 1", parent_account=cls.parent_group, is_group=0
+		)
+		cls.child_leaf_2 = _ensure_expense_account(
+			cls.company, "_Test CF Child Leaf 2", parent_account=cls.parent_group, is_group=0
+		)
+		cls.sub_group = _ensure_expense_account(
+			cls.company, "_Test CF Sub Group", parent_account=cls.parent_group, is_group=1
+		)
+		cls.sub_leaf = _ensure_expense_account(
+			cls.company, "_Test CF Sub Leaf", parent_account=cls.sub_group, is_group=0
+		)
+
 		cls.mode_city_ledger = _ensure_mode_of_payment("_Test CF City Ledger")
 		cls.mode_voucher = _ensure_mode_of_payment("_Test CF Voucher")
+		existing_fy = frappe.db.get_value("Fiscal Year", {"disabled": 0}, "name")
+		if existing_fy:
+			cls.search_fy = existing_fy
+		else:
+			cls.search_fy = "_Test CF Search FY"
+			frappe.get_doc(
+				{
+					"doctype": "Fiscal Year",
+					"year": cls.search_fy,
+					"year_start_date": "2031-01-01",
+					"year_end_date": "2031-12-31",
+				}
+			).insert(ignore_permissions=True)
+
 		cls.hm_user = _ensure_test_user("cf_test_hm@example.com", "Hotel Manager")
 		cls.am_user = _ensure_test_user("cf_test_am@example.com", "Accounts Manager")
 		cls.res_user = _ensure_test_user("cf_test_res@example.com", "Hotel Reservation User")
@@ -133,15 +215,19 @@ class TestInnCashflowBucket(unittest.TestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
 		self._created_buckets = []
+		self._settings_snapshot = _snapshot_settings()
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
 		for name in self._created_buckets:
 			if frappe.db.exists("Inn Cashflow Bucket", name):
 				frappe.delete_doc("Inn Cashflow Bucket", name, force=1, ignore_permissions=True)
+		_restore_settings(self._settings_snapshot)
 		frappe.db.commit()
 
-	def _make_bucket(self, bucket_name, source_type="GL", is_active=1, accounts=None, excluded=None, **kwargs):
+	def _make_bucket(
+		self, bucket_name, source_type="GL", is_active=1, accounts=None, excluded=None, **kwargs
+	):
 		doc = frappe.get_doc(
 			{
 				"doctype": "Inn Cashflow Bucket",
@@ -176,6 +262,47 @@ class TestInnCashflowBucket(unittest.TestCase):
 		self._make_bucket("_Test CF Bucket A", source_type="GL", accounts=[self.accounts[0]])
 		with self.assertRaises(frappe.ValidationError):
 			self._make_bucket("_Test CF Bucket B", source_type="GL", accounts=[self.accounts[0]])
+
+	def test_reject_group_and_child_overlap_across_active_buckets(self):
+		self._make_bucket("_Test CF Group Bucket", source_type="GL", accounts=[self.parent_group])
+
+		# Child leaf under the mapped parent group is rejected
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket("_Test CF Child Overlap", source_type="GL", accounts=[self.child_leaf_1])
+
+		# Nested sub-group and its leaf under the mapped parent group are rejected
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket("_Test CF SubGroup Overlap", source_type="GL", accounts=[self.sub_group])
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket("_Test CF SubLeaf Overlap", source_type="GL", accounts=[self.sub_leaf])
+
+	def test_allow_child_in_other_bucket_when_excluded_from_parent_group_bucket(self):
+		self._make_bucket(
+			"_Test CF Group Minus Child1",
+			source_type="GL",
+			accounts=[self.parent_group],
+			excluded=[self.child_leaf_1],
+		)
+		# Excluded child can now be claimed by another active bucket without double-counting
+		other = self._make_bucket(
+			"_Test CF Dedicated Child1",
+			source_type="GL",
+			accounts=[self.child_leaf_1],
+		)
+		self.assertEqual(other.is_active, 1)
+
+		# Non-excluded sibling leaf is still blocked
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket("_Test CF Sibling Conflict", source_type="GL", accounts=[self.child_leaf_2])
+
+	def test_reject_gl_bucket_when_exclusions_cover_all_mapped_accounts(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket(
+				"_Test CF Fully Excluded",
+				source_type="GL",
+				accounts=[self.sub_leaf],
+				excluded=[self.sub_group],
+			)
 
 	def test_inactive_bucket_can_share_account_but_reactivating_is_rejected(self):
 		self._make_bucket("_Test CF Active Bucket", source_type="GL", is_active=1, accounts=[self.accounts[0]])
@@ -212,6 +339,24 @@ class TestInnCashflowBucket(unittest.TestCase):
 				accounts=[self.accounts[0], self.accounts[0]],
 			)
 
+	def test_reject_cross_company_accounts_on_bucket(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket(
+				"_Test CF Cross Co Mapped",
+				source_type="GL",
+				company=self.company,
+				accounts=[self.company2_account],
+			)
+
+		with self.assertRaises(frappe.ValidationError):
+			self._make_bucket(
+				"_Test CF Cross Co Excluded",
+				source_type="GL",
+				company=self.company,
+				accounts=[self.accounts[0]],
+				excluded=[self.company2_account],
+			)
+
 	def test_valid_and_invalid_color_hex(self):
 		bucket = self._make_bucket(
 			"_Test CF Color OK",
@@ -237,6 +382,8 @@ class TestInnCashflowBucket(unittest.TestCase):
 		settings.hotel_subtitle = "Executive Cashflow"
 		settings.default_company = self.company
 		settings.reconciliation_tolerance = 100000
+		settings.pb1_reference_account = None
+		settings.service_charge_reference_account = None
 		settings.non_cash_modes = []
 		settings.append(
 			"non_cash_modes",
@@ -266,8 +413,19 @@ class TestInnCashflowBucket(unittest.TestCase):
 		with self.assertRaises(frappe.ValidationError):
 			reloaded.save()
 
+		# Cross-company reference account rejected
+		reloaded.reload()
+		reloaded.pb1_reference_account = self.company2_account
+		with self.assertRaises(frappe.ValidationError):
+			reloaded.save()
+
+		reloaded.reload()
+		reloaded.service_charge_reference_account = self.company2_account
+		with self.assertRaises(frappe.ValidationError):
+			reloaded.save()
+
 	# ------------------------------------------------------------------
-	# Strict role permissions
+	# Strict role permissions & safe Desk link-search queries
 	# ------------------------------------------------------------------
 	def test_doctype_permissions_are_strictly_scoped(self):
 		for doctype in ("Inn Cashflow Settings", "Inn Cashflow Bucket"):
@@ -298,3 +456,31 @@ class TestInnCashflowBucket(unittest.TestCase):
 					frappe.has_permission(doctype, ptype, user=self.res_user),
 					f"{self.res_user} must NOT have {ptype} on {doctype}",
 				)
+
+	def test_safe_link_search_queries_allow_hotel_manager_and_block_reservation_user(self):
+		acc_query = "inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings.search_cashflow_accounts"
+		mop_query = "inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings.search_cashflow_modes_of_payment"
+		fy_query = "inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings.search_cashflow_fiscal_years"
+
+		# Hotel Manager-only user (without Accounts role) can search links via custom queries
+		for allowed_user in (self.hm_user, self.am_user):
+			frappe.set_user(allowed_user)
+			acc_res = search_link(
+				"Account", "_Test CF Expense", query=acc_query, filters={"company": self.company}
+			)
+			self.assertTrue(any(r["value"] == self.accounts[0] for r in acc_res))
+
+			mop_res = search_link("Mode of Payment", "_Test CF City", query=mop_query)
+			self.assertTrue(any(r["value"] == self.mode_city_ledger for r in mop_res))
+
+			fy_res = search_link("Fiscal Year", self.search_fy, query=fy_query)
+			self.assertTrue(any(r["value"] == self.search_fy for r in fy_res))
+
+		# Hotel Reservation User is blocked with PermissionError
+		frappe.set_user(self.res_user)
+		with self.assertRaises(frappe.PermissionError):
+			search_cashflow_accounts("Account", "", "name", 0, 10, {"company": self.company})
+		with self.assertRaises(frappe.PermissionError):
+			search_cashflow_modes_of_payment("Mode of Payment", "", "name", 0, 10, {})
+		with self.assertRaises(frappe.PermissionError):
+			search_cashflow_fiscal_years("Fiscal Year", "", "name", 0, 10, {})

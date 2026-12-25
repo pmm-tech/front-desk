@@ -22,11 +22,12 @@
    "reqd": 1
   },
   {
-   "description": "Outflow bucket this manual line rolls into (optional for Inflow lines).",
+   "description": "Outflow bucket this manual line rolls into (required for Outflow, optional for Inflow).",
    "fieldname": "bucket",
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Bucket",
+   "mandatory_depends_on": "eval:doc.direction=='Outflow'",
    "options": "Inn Cashflow Bucket"
   },
   {
