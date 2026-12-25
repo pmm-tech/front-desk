@@ -1,0 +1,157 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "field:bucket_name",
+ "creation": "2026-12-25 10:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "bucket_name",
+  "source_type",
+  "is_active",
+  "cb_meta",
+  "display_order",
+  "color_hex",
+  "company",
+  "accounts_section",
+  "accounts",
+  "excluded_accounts",
+  "notes_section",
+  "description"
+ ],
+ "fields": [
+  {
+   "fieldname": "bucket_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Bucket Name",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "default": "GL",
+   "fieldname": "source_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Source Type",
+   "options": "GL\nManual\nHybrid",
+   "reqd": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "is_active",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Is Active"
+  },
+  {
+   "fieldname": "cb_meta",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "10",
+   "fieldname": "display_order",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Display Order",
+   "reqd": 1
+  },
+  {
+   "default": "#2B4C7E",
+   "description": "Hex color code used for this bucket in dashboard charts and PDF exports (e.g. #2B4C7E).",
+   "fieldname": "color_hex",
+   "fieldtype": "Color",
+   "label": "Color (Hex)"
+  },
+  {
+   "description": "Optional company scope for account filtering.",
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Company"
+  },
+  {
+   "fieldname": "accounts_section",
+   "fieldtype": "Section Break",
+   "label": "GL Account Mapping"
+  },
+  {
+   "description": "GL accounts aggregated into this outflow bucket. At least one account is required when Source Type is GL.",
+   "fieldname": "accounts",
+   "fieldtype": "Table",
+   "label": "Mapped GL Accounts",
+   "options": "Inn Cashflow Bucket Account"
+  },
+  {
+   "description": "Non-cash or excluded GL accounts (e.g. Depreciation, Voucher Payment) excluded from this bucket and ignored by the Unmapped GL guard.",
+   "fieldname": "excluded_accounts",
+   "fieldtype": "Table",
+   "label": "Excluded GL Accounts",
+   "options": "Inn Cashflow Bucket Account"
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "notes_section",
+   "fieldtype": "Section Break",
+   "label": "Notes"
+  },
+  {
+   "fieldname": "description",
+   "fieldtype": "Small Text",
+   "label": "Description"
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-25 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Inn Hotels",
+ "name": "Inn Cashflow Bucket",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Hotel Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "display_order",
+ "sort_order": "ASC",
+ "states": [],
+ "track_changes": 1
+}
