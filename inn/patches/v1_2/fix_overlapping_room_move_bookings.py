@@ -46,13 +46,16 @@ def _coalesce_changes(changes):
     return [c for c in coalesced if str(c["old_value"]) != str(c["new_value"])]
 
 
-def plan_room_booking_repair(bookings_by_res, moves):
+def plan_room_booking_repair(bookings_by_res, moves, manual_review=None):
     """Pure helper that plans the repairs for room move overlaps.
 
     Assumes standard `create_move_room_by_reservation` insert order
     (`old_booking.creation <= move.creation <= new_booking.creation`) when both
-    timestamps are present, with a fallback for late-recorded manual moves where the
-    new booking was created manually before `Inn Move Room` was inserted.
+    timestamps are present. If a move has a `creation` timestamp and `new_room`,
+    but no `Inn Room Booking` of any status (including `Canceled`) exists for
+    `new_room` in `[move.creation, next_move.creation)`, the entire reservation
+    is excluded from automatic changes and appended to `manual_review` (if
+    provided) for manual inspection rather than guessing a pre-move booking.
 
     Returns a deduplicated list of change dictionaries (at most one per `(name, field)`):
     [{
@@ -67,10 +70,10 @@ def plan_room_booking_repair(bookings_by_res, moves):
     """
     changes = []
     processed_bookings = set()
+    excluded_reservations = set()
 
     # Group moves per reservation in deterministic chronological order so we can
-    # upper-bound `new_room` matching by the next move's creation timestamp and track
-    # prior departures from a room in A->B->A / A->B->C->B ping-pong sequences.
+    # upper-bound `new_room` matching by the next move's creation timestamp.
     moves_by_res = {}
     for idx, move in enumerate(moves):
         res_id = move.get("reservation_id")
@@ -85,11 +88,77 @@ def plan_room_booking_repair(bookings_by_res, moves):
             )
         )
 
-    # Pass 1: Correlate with historical Inn Move Room records
-    for res_id, indexed_moves in moves_by_res.items():
-        res_moves = [m for _, m in indexed_moves]
+    # Pre-check: detect late-manual-move / missing-post-move-booking reservations
+    # and exclude them from ALL automatic changes (both Pass 1 and Pass 2).
+    for res_id in sorted(moves_by_res.keys(), key=lambda x: str(x or "")):
+        res_moves = [m for _, m in moves_by_res[res_id]]
         res_bookings = bookings_by_res.get(res_id, [])
-        last_depart_by_room = {}
+
+        for move_idx, move in enumerate(res_moves):
+            new_room = move.get("new_room")
+            move_creation = _normalize_dt(move.get("creation"))
+            if not new_room or move_creation is None:
+                continue
+
+            next_move_creation = (
+                _normalize_dt(res_moves[move_idx + 1].get("creation"))
+                if move_idx + 1 < len(res_moves)
+                else None
+            )
+
+            # Check ALL bookings in `new_room` regardless of status (Canceled included).
+            # A booking without a `creation` timestamp counts as matching so legacy/partial
+            # fixtures without booking timestamps are not falsely excluded.
+            has_booking_in_window = False
+            for b in res_bookings:
+                if b.get("room_id") != new_room:
+                    continue
+                b_creation = _normalize_dt(b.get("creation"))
+                if b_creation is None:
+                    has_booking_in_window = True
+                    break
+                if b_creation >= move_creation and (
+                    next_move_creation is None or b_creation < next_move_creation
+                ):
+                    has_booking_in_window = True
+                    break
+
+            if not has_booking_in_window:
+                excluded_reservations.add(res_id)
+                if manual_review is not None:
+                    window_end = str(next_move_creation) if next_move_creation else "inf"
+                    manual_review.append({
+                        "reservation_id": res_id,
+                        "move_name": move.get("name"),
+                        "old_room_id": move.get("old_room_id"),
+                        "new_room": new_room,
+                        "move_creation": str(move.get("creation")),
+                        "bookings": [
+                            {
+                                "name": b.get("name"),
+                                "room_id": b.get("room_id"),
+                                "start": str(b.get("start")),
+                                "end": str(b.get("end")),
+                                "status": b.get("status"),
+                                "creation": str(b.get("creation")),
+                            }
+                            for b in res_bookings
+                        ],
+                        "why": (
+                            "No Inn Room Booking (any status, Canceled included) found for "
+                            "new_room {0} in creation window [{1}, {2}); excluded from automatic "
+                            "repair for manual review (possible late-recorded manual move)."
+                        ).format(new_room, move_creation, window_end),
+                    })
+                break
+
+    # Pass 1: Correlate with historical Inn Move Room records
+    for res_id in sorted(moves_by_res.keys(), key=lambda x: str(x or "")):
+        if res_id in excluded_reservations:
+            continue
+
+        res_moves = [m for _, m in moves_by_res[res_id]]
+        res_bookings = bookings_by_res.get(res_id, [])
 
         for move_idx, move in enumerate(res_moves):
             old_room = move.get("old_room_id")
@@ -167,59 +236,38 @@ def plan_room_booking_repair(bookings_by_res, moves):
 
                         processed_bookings.add(b.get("name"))
 
-            if old_room and move_creation is not None:
-                last_depart_by_room[old_room] = move_creation
-
             # Check new room bookings (restore start date if backdated to reservation arrival).
-            # Primary match: bookings in `new_room` created in `[move_creation, next_move_creation)`
+            # Match only bookings in `new_room` created in `[move_creation, next_move_creation)`
             # so neither an earlier stay in `new_room` (A->B->A) nor a later re-entry into
             # `new_room` (A->B->C->B) is matched by this move.
-            new_room_candidates = [
-                b for b in res_bookings
-                if b.get("room_id") == new_room and b.get("status") != "Canceled"
-            ]
-            matched_new_bookings = []
-            for b in new_room_candidates:
-                b_creation = _normalize_dt(b.get("creation"))
-                if move_creation and b_creation:
-                    if b_creation < move_creation:
-                        continue
-                    if next_move_creation and b_creation >= next_move_creation:
-                        continue
-                matched_new_bookings.append(b)
-
-            # Fallback for late-recorded manual moves: if staff manually created the new-room
-            # booking before inserting `Inn Move Room`, `matched_new_bookings` is empty. Match
-            # a pre-move booking in `new_room` only if it was created strictly after the last
-            # departure from `new_room` (so prior ping-pong visits are never touched).
-            if not matched_new_bookings and move_creation is not None:
-                last_depart = last_depart_by_room.get(new_room)
-                for b in new_room_candidates:
+            for b in res_bookings:
+                if b.get("room_id") == new_room and b.get("status") != "Canceled":
                     b_creation = _normalize_dt(b.get("creation"))
-                    if b_creation is None or b_creation >= move_creation:
-                        continue
-                    if last_depart is not None and b_creation <= last_depart:
-                        continue
-                    matched_new_bookings.append(b)
-
-            for b in matched_new_bookings:
-                b_start = getdate(b.get("start"))
-                b_end = getdate(b.get("end")) if b.get("end") else None
-                if b_start < move_date and (b_end is None or move_date <= b_end):
-                    changes.append({
-                        "name": b.get("name"),
-                        "reservation_id": res_id,
-                        "room_id": new_room,
-                        "field": "start",
-                        "old_value": str(b_start),
-                        "new_value": str(move_date),
-                        "reason": "start_date_restoration",
-                    })
-                    b["start"] = move_date
-                    processed_bookings.add(b.get("name"))
+                    if move_creation and b_creation:
+                        if b_creation < move_creation:
+                            continue
+                        if next_move_creation and b_creation >= next_move_creation:
+                            continue
+                    b_start = getdate(b.get("start"))
+                    b_end = getdate(b.get("end")) if b.get("end") else None
+                    if b_start < move_date and (b_end is None or move_date <= b_end):
+                        changes.append({
+                            "name": b.get("name"),
+                            "reservation_id": res_id,
+                            "room_id": new_room,
+                            "field": "start",
+                            "old_value": str(b_start),
+                            "new_value": str(move_date),
+                            "reason": "start_date_restoration",
+                        })
+                        b["start"] = move_date
+                        processed_bookings.add(b.get("name"))
 
     # Pass 2: Secondary sweep for any remaining multi-segment overlaps
-    for res_id in sorted(bookings_by_res.keys()):
+    for res_id in sorted(bookings_by_res.keys(), key=lambda x: str(x or "")):
+        if res_id in excluded_reservations:
+            continue
+
         res_bookings = bookings_by_res[res_id]
         active_segments = [
             b for b in res_bookings
@@ -325,16 +373,38 @@ def execute(dry_run=False):
             bookings_by_res.setdefault(res_id, []).append(b)
 
     # 3. Plan repairs
-    changes = plan_room_booking_repair(bookings_by_res, moves)
+    manual_review = []
+    changes = plan_room_booking_repair(bookings_by_res, moves, manual_review=manual_review)
 
     print("Identified {0} booking updates needed across {1} distinct reservations.".format(
         len(changes),
         len(set(c["reservation_id"] for c in changes))
     ))
 
+    if manual_review:
+        print("\nExcluded {0} reservation(s) for manual review:".format(len(manual_review)))
+        for item in manual_review:
+            print("  - {0} (move {1} {2}->{3} at {4}): {5}".format(
+                item["reservation_id"],
+                item["move_name"],
+                item["old_room_id"],
+                item["new_room"],
+                item["move_creation"],
+                item["why"],
+            ))
+            for b in item["bookings"]:
+                print("      booking {0}: room={1} {2}..{3} status={4} creation={5}".format(
+                    b["name"], b["room_id"], b["start"], b["end"], b["status"], b["creation"]
+                ))
+
     if not changes:
         print("No overlapping room bookings found. Database is clean.")
-        return {"dry_run": dry_run, "changes_count": 0, "changes": []}
+        return {
+            "dry_run": dry_run,
+            "changes_count": 0,
+            "changes": [],
+            "manual_review": manual_review,
+        }
 
     # Print summary table
     print("\n{:<15} {:<12} {:<10} {:<8} {:<15} {:<15} {:<22}".format(
@@ -367,6 +437,7 @@ def execute(dry_run=False):
         "dry_run": dry_run,
         "changes_count": len(changes),
         "changes": changes,
+        "manual_review": manual_review,
     }
 
 

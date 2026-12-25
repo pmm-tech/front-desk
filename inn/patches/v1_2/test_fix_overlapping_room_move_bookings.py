@@ -719,24 +719,69 @@ class TestFixOverlappingRoomMoveBookings(unittest.TestCase):
         ])
         self.assertEqual(plan_room_booking_repair(bookings_by_res, moves), [])
 
-    def test_late_manual_move_restores_new_start_and_preserves_old_segment(self):
-        """Manual new booking created before Inn Move Room must restore start rather than canceling old segment."""
-        res_id = "RSV-MANUAL-MOVE"
+    def test_case_a_canceled_post_move_booking_does_not_touch_pre_move_booking(self):
+        """Case (a): Canceled post-move booking in window satisfies window check; pre-move booking untouched."""
+        res_id = "RSV-CASE-A"
         moves = [
             {
-                "name": "MV-MAN-1",
+                "name": "MV-A-1",
                 "reservation_id": res_id,
                 "old_room_id": "R-501",
                 "new_room": "R-502",
                 "arrival": "2026-11-14",
                 "departure": "2026-11-16",
-                "creation": "2026-11-14 15:00:00",  # Recorded AFTER manual new booking
+                "creation": "2026-11-14 15:00:00",
             }
         ]
         bookings_by_res = {
             res_id: [
                 {
-                    "name": "BK-MAN-OLD",
+                    "name": "BK-A-PRE",
+                    "reference_name": res_id,
+                    "room_id": "R-502",
+                    "start": "2026-11-13",
+                    "end": "2026-11-16",
+                    "room_availability": "Room Sold",
+                    "status": "Finished",
+                    "creation": "2026-11-12 10:00:00",  # Pre-move booking in new_room
+                },
+                {
+                    "name": "BK-A-POST-CANCELED",
+                    "reference_name": res_id,
+                    "room_id": "R-502",
+                    "start": "2026-11-14",
+                    "end": "2026-11-14",
+                    "room_availability": "Room Sold",
+                    "status": "Canceled",
+                    "creation": "2026-11-14 15:00:01",  # In window, Canceled
+                },
+            ]
+        }
+
+        manual_review = []
+        changes = plan_room_booking_repair(bookings_by_res, moves, manual_review=manual_review)
+        self.assertEqual(changes, [])
+        self.assertEqual(manual_review, [])
+        self.assertEqual(getdate(bookings_by_res[res_id][0]["start"]), getdate("2026-11-13"))
+
+    def test_case_b_sole_original_booking_or_late_manual_move_excluded_for_manual_review(self):
+        """Case (b): No post-move booking in window (sole pre-move / late manual move) emits no changes and flags manual review."""
+        res_id = "RSV-CASE-B"
+        moves = [
+            {
+                "name": "MV-B-1",
+                "reservation_id": res_id,
+                "old_room_id": "R-501",
+                "new_room": "R-502",
+                "arrival": "2026-11-14",
+                "departure": "2026-11-16",
+                "creation": "2026-11-14 15:00:00",
+            }
+        ]
+        bookings_by_res = {
+            res_id: [
+                {
+                    "name": "BK-B-OLD",
                     "reference_name": res_id,
                     "room_id": "R-501",
                     "start": "2026-11-13",
@@ -746,46 +791,86 @@ class TestFixOverlappingRoomMoveBookings(unittest.TestCase):
                     "creation": "2026-11-12 10:00:00",
                 },
                 {
-                    "name": "BK-MAN-NEW",
+                    "name": "BK-B-PRE-NEW",
                     "reference_name": res_id,
                     "room_id": "R-502",
-                    "start": "2026-11-13",  # Backdated to arrival
+                    "start": "2026-11-13",  # Pre-move booking in new_room (late manual move / sole original)
                     "end": "2026-11-16",
                     "room_availability": "Room Sold",
                     "status": "Finished",
-                    "creation": "2026-11-14 14:30:00",  # Created 30 min BEFORE move
+                    "creation": "2026-11-14 14:30:00",  # Before move_creation
                 },
             ]
         }
 
-        changes = plan_room_booking_repair(bookings_by_res, moves)
-        self.assertEqual(changes, [
+        manual_review = []
+        changes = plan_room_booking_repair(bookings_by_res, moves, manual_review=manual_review)
+        self.assertEqual(changes, [])
+        self.assertEqual(len(manual_review), 1)
+        self.assertEqual(manual_review[0]["reservation_id"], res_id)
+        self.assertEqual(manual_review[0]["move_name"], "MV-B-1")
+        self.assertEqual([b["name"] for b in manual_review[0]["bookings"]], ["BK-B-OLD", "BK-B-PRE-NEW"])
+        self.assertIn("manual review", manual_review[0]["why"])
+        # Neither Pass 1 nor Pass 2 mutated any booking
+        self.assertEqual(bookings_by_res[res_id][0]["status"], "Finished")
+        self.assertEqual(getdate(bookings_by_res[res_id][0]["end"]), getdate("2026-11-16"))
+        self.assertEqual(getdate(bookings_by_res[res_id][1]["start"]), getdate("2026-11-13"))
+
+    def test_case_c_second_move_into_same_room_without_post_move_booking_excluded(self):
+        """Case (c): Second move into room B with no post-move booking excludes reservation instead of hijacking first move's booking."""
+        res_id = "RSV-CASE-C"
+        moves = [
             {
-                "name": "BK-MAN-OLD",
+                "name": "MV-C-1",
                 "reservation_id": res_id,
-                "room_id": "R-501",
-                "field": "end",
-                "old_value": "2026-11-16",
-                "new_value": "2026-11-14",
-                "reason": "mid_stay_truncation",
+                "old_room_id": "R-A",
+                "new_room": "R-B",
+                "arrival": "2026-09-02",
+                "departure": "2026-09-06",
+                "creation": "2026-09-02 12:00:00",
             },
             {
-                "name": "BK-MAN-NEW",
+                "name": "MV-C-2",
                 "reservation_id": res_id,
-                "room_id": "R-502",
-                "field": "start",
-                "old_value": "2026-11-13",
-                "new_value": "2026-11-14",
-                "reason": "start_date_restoration",
+                "old_room_id": "R-C",
+                "new_room": "R-B",
+                "arrival": "2026-09-04",
+                "departure": "2026-09-06",
+                "creation": "2026-09-04 12:00:00",  # No booking in R-B at >= T2
             },
-        ])
-        by_name = {b["name"]: b for b in bookings_by_res[res_id]}
-        self.assertEqual(by_name["BK-MAN-OLD"]["status"], "Finished")
-        self.assertEqual((getdate(by_name["BK-MAN-OLD"]["start"]), getdate(by_name["BK-MAN-OLD"]["end"])),
-                         (getdate("2026-11-13"), getdate("2026-11-14")))
-        self.assertEqual((getdate(by_name["BK-MAN-NEW"]["start"]), getdate(by_name["BK-MAN-NEW"]["end"])),
-                         (getdate("2026-11-14"), getdate("2026-11-16")))
-        self.assertEqual(plan_room_booking_repair(bookings_by_res, moves), [])
+        ]
+        bookings_by_res = {
+            res_id: [
+                {
+                    "name": "BK-C-A",
+                    "reference_name": res_id,
+                    "room_id": "R-A",
+                    "start": "2026-09-01",
+                    "end": "2026-09-02",
+                    "room_availability": "Room Sold",
+                    "status": "Finished",
+                    "creation": "2026-09-01 10:00:00",
+                },
+                {
+                    "name": "BK-C-B1",
+                    "reference_name": res_id,
+                    "room_id": "R-B",
+                    "start": "2026-09-02",
+                    "end": "2026-09-06",
+                    "room_availability": "Room Sold",
+                    "status": "Finished",
+                    "creation": "2026-09-02 12:00:01",
+                },
+            ]
+        }
+
+        manual_review = []
+        changes = plan_room_booking_repair(bookings_by_res, moves, manual_review=manual_review)
+        self.assertEqual(changes, [])
+        self.assertEqual(len(manual_review), 1)
+        self.assertEqual(manual_review[0]["reservation_id"], res_id)
+        self.assertEqual(manual_review[0]["move_name"], "MV-C-2")
+        self.assertEqual(getdate(bookings_by_res[res_id][1]["start"]), getdate("2026-09-02"))
 
     def test_mixed_tz_aware_and_naive_creation_and_pass2_none_creation_order(self):
         """Mixed tz-aware/naive creation timestamps must not raise TypeError, and Pass 2 handles creation=None."""
