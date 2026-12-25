@@ -11,6 +11,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import add_days, cint, flt, getdate
 
+from inn.inn_hotels.cashflow.gl_utils import gl_closing_exclusion_sql
 from inn.inn_hotels.doctype.inn_cashflow_settings.inn_cashflow_settings import (
 	ALLOWED_CASHFLOW_ROLES,
 	ensure_cashflow_permission,
@@ -111,7 +112,7 @@ def get_previous_closed_period(company, period_start, exclude_name=None):
 
 
 def get_accrued_gl_amount(company, account, period_start, period_end):
-	"""Return net accrued credit (SUM(credit - debit)) from non-opening GL Entries for a liability account."""
+	"""Return net accrued credit from operating (non-opening, non-closing) GL Entries."""
 	if not company or not account or not period_start or not period_end:
 		return 0.0
 
@@ -131,12 +132,13 @@ def get_accrued_gl_amount(company, account, period_start, period_end):
 		params["rgt"] = acc_info.rgt
 		params["acc_company"] = acc_info.company
 		row = frappe.db.sql(
-			"""
+			f"""
 			SELECT COALESCE(SUM(gle.credit - gle.debit), 0) AS net_credit
 			FROM `tabGL Entry` gle
 			INNER JOIN `tabAccount` acc ON acc.name = gle.account
 			WHERE gle.is_cancelled = 0
 			  AND IFNULL(gle.is_opening, 'No') = 'No'
+			  {gl_closing_exclusion_sql("gle")}
 			  AND gle.company = %(company)s
 			  AND acc.company = %(acc_company)s
 			  AND acc.lft >= %(lft)s
@@ -149,14 +151,15 @@ def get_accrued_gl_amount(company, account, period_start, period_end):
 	else:
 		params["account"] = account
 		row = frappe.db.sql(
-			"""
-			SELECT COALESCE(SUM(credit - debit), 0) AS net_credit
-			FROM `tabGL Entry`
-			WHERE is_cancelled = 0
-			  AND IFNULL(is_opening, 'No') = 'No'
-			  AND company = %(company)s
-			  AND account = %(account)s
-			  AND posting_date BETWEEN %(period_start)s AND %(period_end)s
+			f"""
+			SELECT COALESCE(SUM(gle.credit - gle.debit), 0) AS net_credit
+			FROM `tabGL Entry` gle
+			WHERE gle.is_cancelled = 0
+			  AND IFNULL(gle.is_opening, 'No') = 'No'
+			  {gl_closing_exclusion_sql("gle")}
+			  AND gle.company = %(company)s
+			  AND gle.account = %(account)s
+			  AND gle.posting_date BETWEEN %(period_start)s AND %(period_end)s
 			""",
 			params,
 			as_dict=True,
@@ -189,7 +192,11 @@ def get_period_defaults(company, fiscal_year, month, exclude_name=None):
 	return {
 		"period_start": str(period_start),
 		"period_end": str(period_end),
-		"opening_bank_cash": flt(prev.actual_closing_bank_cash) if prev else None,
+		"opening_bank_cash": (
+			flt(prev.actual_closing_bank_cash)
+			if prev and abs(flt(prev.actual_closing_bank_cash)) > 0.005
+			else None
+		),
 		"previous_period_entry": prev.name if prev else None,
 		"accrued_pb1_reference": refs["accrued_pb1_reference"],
 		"accrued_service_charge_reference": refs["accrued_service_charge_reference"],
@@ -225,7 +232,7 @@ class InnCashflowPeriodEntry(Document):
 		if self.opening_bank_cash is not None:
 			return
 		prev = get_previous_closed_period(self.company, self.period_start, exclude_name=self.name)
-		if prev:
+		if prev and abs(flt(prev.actual_closing_bank_cash)) > 0.005:
 			self.opening_bank_cash = flt(prev.actual_closing_bank_cash)
 
 	def populate_accrued_references(self):

@@ -17,6 +17,15 @@ class InnFolioTransaction(Document):
         if amount == 0:
         	raise ValueError("Amount cannot be zero")
 
+
+def on_doctype_update():
+	# DocType sync (including fresh app install) calls this hook; keep the
+	# cashflow folio lookup index present even though patches are marked
+	# complete at install time.
+	from inn.inn_hotels.cashflow.indexes import ensure_folio_audit_date_index
+
+	ensure_folio_audit_date_index()
+
 @frappe.whitelist()
 def get_mode_of_payment_account(mode_of_payment_id, company_name=frappe.get_doc("Global Defaults").default_company):
 	return frappe.db.get_value('Mode of Payment Account', {'parent': mode_of_payment_id, 'company': company_name}, "default_account")
