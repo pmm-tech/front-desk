@@ -484,3 +484,21 @@ class TestInnCashflowBucket(unittest.TestCase):
 			search_cashflow_modes_of_payment("Mode of Payment", "", "name", 0, 10, {})
 		with self.assertRaises(frappe.PermissionError):
 			search_cashflow_fiscal_years("Fiscal Year", "", "name", 0, 10, {})
+
+	def test_link_search_clamps_pagination_and_requires_str_company(self):
+		frappe.set_user(self.am_user)
+		# Negative start and negative/oversized page_len are safely clamped without error
+		rows = search_cashflow_accounts("Account", "", "name", -10, 9999, {"company": self.company})
+		self.assertLessEqual(len(rows), 100)
+		self.assertGreater(len(rows), 0)
+
+		rows_zero_len = search_cashflow_modes_of_payment("Mode of Payment", "", "name", -5, -1, {})
+		self.assertLessEqual(len(rows_zero_len), 100)
+
+		rows_fy = search_cashflow_fiscal_years("Fiscal Year", "", "name", -1, 500, {})
+		self.assertLessEqual(len(rows_fy), 100)
+
+		# Non-str company filter is rejected
+		for bad_company in (["in", [self.company]], 123, {"name": self.company}):
+			with self.assertRaises(frappe.ValidationError):
+				search_cashflow_accounts("Account", "", "name", 0, 10, {"company": bad_company})

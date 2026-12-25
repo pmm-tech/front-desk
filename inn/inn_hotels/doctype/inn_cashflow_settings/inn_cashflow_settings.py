@@ -7,6 +7,15 @@ from frappe.model.document import Document
 from frappe.utils import cint, flt
 
 ALLOWED_CASHFLOW_ROLES = frozenset({"System Manager", "Hotel Manager", "Accounts Manager"})
+DEFAULT_SEARCH_PAGE_LEN = 20
+MAX_SEARCH_PAGE_LEN = 100
+
+
+def _normalize_search_pagination(start, page_len):
+	safe_start = max(0, cint(start))
+	raw_len = cint(page_len)
+	safe_len = DEFAULT_SEARCH_PAGE_LEN if raw_len <= 0 else min(raw_len, MAX_SEARCH_PAGE_LEN)
+	return safe_start, safe_len
 
 
 def ensure_cashflow_permission():
@@ -27,13 +36,17 @@ def search_cashflow_accounts(doctype, txt, searchfield, start, page_len, filters
 	"""Role-gated Account link search so Hotel Manager users without Accounting roles can configure Cashflow."""
 	ensure_cashflow_permission()
 	filters = filters or {}
-	company = filters.get("company") if isinstance(filters, dict) else None
+	raw_company = filters.get("company") if isinstance(filters, dict) else None
+	if raw_company is not None and not isinstance(raw_company, str):
+		frappe.throw(_("Company filter must be a string."))
+	company = raw_company.strip() if isinstance(raw_company, str) else ""
 
+	safe_start, safe_len = _normalize_search_pagination(start, page_len)
 	conditions = ["disabled = 0"]
 	params = {
 		"txt": f"%{txt or ''}%",
-		"start": cint(start),
-		"page_len": cint(page_len) or 20,
+		"start": safe_start,
+		"page_len": safe_len,
 	}
 	if company:
 		conditions.append("company = %(company)s")
@@ -59,10 +72,11 @@ def search_cashflow_accounts(doctype, txt, searchfield, start, page_len, filters
 def search_cashflow_modes_of_payment(doctype, txt, searchfield, start, page_len, filters):
 	"""Role-gated Mode of Payment link search for Executive Cashflow settings."""
 	ensure_cashflow_permission()
+	safe_start, safe_len = _normalize_search_pagination(start, page_len)
 	params = {
 		"txt": f"%{txt or ''}%",
-		"start": cint(start),
-		"page_len": cint(page_len) or 20,
+		"start": safe_start,
+		"page_len": safe_len,
 	}
 	return frappe.db.sql(
 		"""
@@ -82,10 +96,11 @@ def search_cashflow_modes_of_payment(doctype, txt, searchfield, start, page_len,
 def search_cashflow_fiscal_years(doctype, txt, searchfield, start, page_len, filters):
 	"""Role-gated Fiscal Year link search for Executive Cashflow Period Entries."""
 	ensure_cashflow_permission()
+	safe_start, safe_len = _normalize_search_pagination(start, page_len)
 	params = {
 		"txt": f"%{txt or ''}%",
-		"start": cint(start),
-		"page_len": cint(page_len) or 20,
+		"start": safe_start,
+		"page_len": safe_len,
 	}
 	return frappe.db.sql(
 		"""
